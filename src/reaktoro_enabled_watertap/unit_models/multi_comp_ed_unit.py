@@ -31,15 +31,14 @@ from reaktoro_enabled_watertap.utils.reaktoro_utils import (
 from idaes.core import UnitModelCostingBlock
 from reaktoro_enabled_watertap.utils import scale_utils as scu
 import idaes.core.util.scaling as iscale
-from watertap.unit_models.electrodialysis_bipolar_1D import (
-    Electrodialysis_Bipolar_1D,
+from watertap.unit_models.electrodialysis_1D import (
+    Electrodialysis1D,
+    LimitingCurrentDensityMethod,
     ElectricalOperationMode,
-    LimitingCurrentDensitybpmMethod,
     PressureDropMethod,
     FrictionFactorMethod,
     HydraulicDiameterMethod,
 )
-import STREAM.utils.utils as utils
 
 from watertap.property_models.multicomp_aq_sol_prop_pack import (
     MCASParameterBlock,
@@ -164,3 +163,71 @@ class MultiCompEDData(WaterTapFlowsheetBlockData):
             """,
         ),
     )
+
+    def build(self):
+        super().build()
+        if self.config.viable_reagents is None:
+            self.config.viable_reagents = ViableReagents()
+        if self.config.viable_precipitants is None:
+            self.config.viable_precipitants = ViablePrecipitants()
+
+        self.unit = Electrodialysis1D(
+            property_package=self.config.default_property_package,
+            finite_elements=10,
+            salt_calculation=True,
+            pressure_drop_method=PressureDropMethod.none,
+            friction_factor_method=FrictionFactorMethod.fixed,
+            hydraulic_diameter_method=HydraulicDiameterMethod.conventional,
+            operation_mode=ElectricalOperationMode.Constant_Voltage,
+            limiting_current_density_method=LimitingCurrentDensityMethod.InitialValue,
+            has_Nernst_diffusion_layer=True
+        )
+
+        for cv in ["diluate", "concentrate"]:
+            blk = self.unit.find_component(cv)
+            blk.properties[0, 0].conc_mass_phase_comp
+            blk.properties[0, 0].conc_mol_phase_comp
+            vs = {}
+            blk.pH = Var(
+                [f"inlet_{cv}", f"outlet_{cv}"],
+                initialize=7,
+                units=pyunits.dimensionless,
+                bounds=(0, 14),
+            )
+            blk.pOH = Var(
+                [f"inlet_{cv}", f"outlet_{cv}"],
+                initialize=7,
+                units=pyunits.dimensionless,
+                bounds=(0, 14),
+            )
+
+            @blk.Constraint([f"inlet_{cv}", f"outlet_{cv}"])
+            def eq_pOH(b, p):
+                return b.pH[p] + b.pOH[p] == 14
+
+            # if self.config.track_pE:
+            #     assert False
+            #     blk.pE = Var(
+            #         ["inlet", "outlet"],
+            #         initialize=0,
+            #         units=pyunits.dimensionless,
+            #         bounds=(None, None),
+            #     )
+            for p in [f"inlet_{cv}", f"outlet_{cv}"]:
+                vs = {"pH": blk.pH[p]}
+                print(f"Registering port {p}_{cv} on unit.{p}_{cv} for unit.pH[{p}]")
+                # x = {blk.pH[p].name: blk.pH[p]}
+                # print(x)
+                # if self.config.track_pE:
+                #     print(
+                #         f"Registering port {p}_{cv} on unit.{p}_{cv} for unit.pE[{p}]"
+                #     )
+                #     vs["pE"] = blk.pE[p]
+                self.register_port(
+                    f"{p}_{cv}", self.unit.find_component(f"{p}_{cv}"), vs
+                )
+
+        if self.config.add_reaktoro_chemistry:
+            self.add_reaktoro_chemistry()
+            # pass
+

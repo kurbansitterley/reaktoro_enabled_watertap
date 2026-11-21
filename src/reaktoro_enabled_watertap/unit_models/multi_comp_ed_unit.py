@@ -50,8 +50,8 @@ from reaktoro_pse.reaktoro_block import ReaktoroBlock
 from pyomo.network import Arc
 
 
-@declare_process_block_class("MultiCompED")
-class MultiCompEDData(WaterTapFlowsheetBlockData):
+@declare_process_block_class("MultiCompEDUnit")
+class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
 
     CONFIG = WaterTapFlowsheetBlockData.CONFIG()
     CONFIG.declare(

@@ -32,6 +32,7 @@ def get_source_water_data(water_source, file_location=None):
     mcas_param_dict["mw_data"] = gen_mw_dict(data_dict)
     mcas_param_dict["stokes_radius_data"] = gen_stoke_dict(data_dict)
     mcas_param_dict["charge"] = gen_charge_dict(data_dict)
+    mcas_param_dict["elec_mobility_data"] = get_elec_mobility_dict(data_dict)
 
     # Creats dict with feed properties to pass into multi_comp_feed
     mass_comp_dict = get_feed_comp(data_dict)
@@ -63,9 +64,21 @@ def get_solute_dict(data_dict):
     return solute_list
 
 
+def get_elec_mobility_dict(data_dict):
+    elec_mobility_dict = {}
+    for solute in data_dict["solute_list"].keys():
+        if "electrical_mobility (m/(V*s))" not in data_dict["solute_list"][solute]:
+            continue
+        em = float(data_dict["solute_list"][solute]["electrical_mobility (m/(V*s))"])
+        elec_mobility_dict[("Liq", solute)] = em
+    return elec_mobility_dict
+
+
 def gen_diffusivity_dict(data_dict):
     diff_dict = {}
     for solute in data_dict["solute_list"].keys():
+        if "diffusivity" not in data_dict["solute_list"][solute]:
+            continue
         diff_dict[("Liq", solute)] = float(
             data_dict["solute_list"][solute].get("diffusivity", 0)
         )
@@ -88,6 +101,8 @@ def gen_mw_dict(data_dict):
 def gen_stoke_dict(data_dict):
     stokes_dict = {}
     for solute in data_dict["solute_list"].keys():
+        if "stokes_radius (m)" not in data_dict["solute_list"][solute]:
+            continue
         stokes_dict[solute] = float(
             data_dict["solute_list"][solute].get("stokes_radius (m)", 0)
         )

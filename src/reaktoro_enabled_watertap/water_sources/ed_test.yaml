@@ -8,47 +8,51 @@ solvent_list:
 solute_list:
   Na_+:
     concentration (mg/L): 3890.288
-    # diffusivity: 1.33e-09
+    diffusivity: 1.33e-09
     elemental charge: 1
-    # molecular_weight (kg/mol): 0.022989769
-    molecular_weight (kg/mol): 0.023
+    molecular_weight (kg/mol): 0.022989769
     # stokes_radius (m): 1.84e-10
     electrical_mobility (m/(V*s)): 5.19e-8
   Cl_-:
     concentration (mg/L): 6004.57
-    # diffusivity: 2.03e-09
+    diffusivity: 2.03e-09
     elemental charge: -1
     # molecular_weight (kg/mol): 0.035453
     molecular_weight (kg/mol): 0.0355
     # stokes_radius (m): 1.21e-10
     electrical_mobility (m/(V*s)): 7.92e-8
-  # Ca_2+:
-  #   concentration (mg/L): 167.40000000000003
-  #   diffusivity: 7.53e-10
-  #   elemental charge: 2
-  #   molecular_weight (kg/mol): 0.040078
-  #   stokes_radius (m): 3.09e-10
-  # HCO3_-:
-  #   concentration (mg/L): 74.03
-  #   diffusivity: 1.18e-09
-  #   elemental charge: -1
-  #   molecular_weight (kg/mol): 0.0610168
-  #   stokes_radius (m): 2.06e-10
-  # K_+:
-  #   concentration (mg/L): 5.5
-  #   diffusivity: 1.957e-09
-  #   elemental charge: 1
-  #   molecular_weight (kg/mol): 0.0390983
-  #   stokes_radius (m): 1.25e-10
-  # Mg_2+:
-  #   concentration (mg/L): 19.920000000000005
-  #   diffusivity: 7.05e-10
-  #   elemental charge: 2
-  #   molecular_weight (kg/mol): 0.024305
-  #   stokes_radius (m): 3.47e-10
-  # SO4_2-:
-  #   concentration (mg/L): 1200.0
-  #   diffusivity: 1.07e-09
-  #   elemental charge: -2
-  #   molecular_weight (kg/mol): 0.09606
-  #   stokes_radius (m): 2.3e-10
+  Ca_2+:
+    concentration (mg/L): 167.40000000000003
+    diffusivity: 7.53e-10
+    elemental charge: 2
+    molecular_weight (kg/mol): 0.040078
+    # stokes_radius (m): 3.09e-10
+    electrical_mobility (m/(V*s)): 3.08e-8
+  HCO3_-:
+    concentration (mg/L): 74.03
+    diffusivity: 1.18e-09
+    elemental charge: -1
+    molecular_weight (kg/mol): 0.0610168
+    # stokes_radius (m): 2.06e-10
+    electrical_mobility (m/(V*s)): 4.61e-8
+  K_+:
+    concentration (mg/L): 5.5
+    diffusivity: 1.957e-09
+    elemental charge: 1
+    molecular_weight (kg/mol): 0.0390983
+    # stokes_radius (m): 1.25e-10
+    electrical_mobility (m/(V*s)): 7.62e-8
+  Mg_2+:
+    concentration (mg/L): 19.920000000000005
+    diffusivity: 7.05e-10
+    elemental charge: 2
+    molecular_weight (kg/mol): 0.024305
+    # stokes_radius (m): 3.47e-10
+    electrical_mobility (m/(V*s)): 2.75e-8
+  SO4_2-:
+    concentration (mg/L): 1200.0
+    diffusivity: 1.07e-09
+    elemental charge: -2
+    molecular_weight (kg/mol): 0.09606
+    # stokes_radius (m): 2.3e-10
+    electrical_mobility (m/(V*s)): 4.15e-8

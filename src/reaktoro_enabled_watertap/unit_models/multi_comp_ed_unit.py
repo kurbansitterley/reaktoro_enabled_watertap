@@ -53,13 +53,19 @@ three layers of interfacial physics, in the order they are evaluated:
    (``fixed_charge_concentration``). At each of the four membrane faces the membrane
    phase is in equilibrium with the adjacent electroneutral solution c_int:
 
-       cbar_j = c_int,j * exp(-z_j * y_D)                     (partitioning)
+       cbar_j = K_j * c_int,j * exp(-z_j * y_D)               (partitioning)
        sum_j z_j cbar_j = +X (CEM, fixed charge -X),  -X (AEM)  (membrane electroneutrality)
 
    y_D = F*Delta_phi_D/RT is the Donnan potential (membrane minus solution). Counter-ions
-   are enriched and co-ions excluded, multivalent counter-ions most. Partition is ideal
-   (no activity-coefficient ratio, no specific selectivity). The membrane phase feeds
-   back into ED performance through two options:
+   are enriched and co-ions excluded, multivalent counter-ions most. K_j
+   (``membrane_selectivity_coefficient[mem, j]``, default 1 = ideal Donnan) is a
+   specific selectivity (affinity) coefficient: the part of the partition that charge
+   alone does not explain, i.e. the ratio of solution to membrane activity
+   coefficients, or exp(mu_j) in the ion-affinity form of Mubita et al. (2022). Only
+   ratios of K_j between ions of the same membrane matter. Set K_j through the
+   ``membrane_selectivity`` option, or fit it to a measured permselectivity with
+   ``fit_membrane_selectivity`` (see "Ion-selective membranes" below). The membrane
+   phase feeds back into ED performance through two options:
 
    * ``membrane_transport_numbers=MembraneTransportNumbers.donnan``: transport numbers follow the local membrane
      composition on the face an ion migrates in from (diluate face for counter-ions,
@@ -129,10 +135,34 @@ three layers of interfacial physics, in the order they are evaluated:
 Membrane transport properties
 -----------------------------
 ``set_fixed_operation`` fixes ``ion_trans_number_membrane`` and
-``solute_diffusivity_membrane`` for every ion from ``ION_PROPERTIES`` (placeholder data
-for a generic CEM/AEM pair) via ``calculate_membrane_transport_numbers``. With
+``solute_diffusivity_membrane`` for every ion from ``ION_PROPERTIES`` (literature data
+for standard homogeneous membranes, mainly Neosepta CMX/AMX, with estimates where no
+measurement was found; see the comment above ``ION_PROPERTIES``) via
+``calculate_membrane_transport_numbers``. With
 ``estimate_membrane_transport_properties=True`` (default) they are recomputed from the
 actual inlet composition at initialization; set it to False to supply your own values.
+
+Ion-selective membranes
+-----------------------
+A membrane that prefers some counter-ions over others (monovalent-selective CEMs and
+AEMs, nitrate-selective AEMs, Li-selective CEMs) is described by the selectivity
+coefficients K_j of section 2, e.g. for a Li-selective CEM on a Li/Mg brine::
+
+    MultiCompEDUnit(..., membrane_selectivity={"cem": {"Mg_2+": 0.05}})
+
+or, from a measured permselectivity P_B^A = (J_A/c_A)/(J_B/c_B) at a reference
+solution (low current, well-mixed)::
+
+    m.fs.ed.fit_membrane_selectivity("cem", "Li_+", "Mg_2+", P=4.6,
+                                     conc_mol_m3={"Li_+": 50, "Mg_2+": 50, "Cl_-": 150})
+
+In the Donnan model P_B^A = (z_A Dbar_A K_A exp(-z_A y_D)) / (z_B Dbar_B K_B exp(-z_B y_D)),
+so K_A/K_B follows from P, the membrane diffusivities and the Donnan potential of the
+reference solution. Because y_D changes with concentration, the same K gives a different
+P at other concentrations (for a CEM, P_Mg/Li rises as the solution gets more dilute), so
+fit K at a solution close to the one modeled. With ``MembraneChargeModel.none`` K_j
+scales the permselectivity (``selectivity_ref``) used for the fixed transport numbers
+instead.
 
 Assumptions and limitations
 ---------------------------
@@ -278,153 +308,211 @@ def _optional_enum(enum_cls):
     return domain
 
 
-# Placeholder ion and membrane data for a generic commercial CEM/AEM pair (not a specific
-# membrane): charge, molar mass (g/mol), limiting equivalent conductivity (S cm2/eq),
-# bulk diffusivity (1e-9 m2/s), membrane-phase diffusivity (1e-10 m2/s), drag factor,
-# electrical mobility (1e-8 m2/(V s)) and selectivity relative to Na+ (cations) or Cl-
-# (anions). Used by MultiCompEDUnit.calculate_membrane_transport_numbers.
+def _selectivity_dict(value):
+    """ConfigValue domain for membrane_selectivity: None, {mem: {ion: K}} or
+    {(mem, ion): K}; returns {(mem, ion): K} with mem in ("cem", "aem") and K > 0"""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("membrane_selectivity must be a dict")
+    out = {}
+    for key, v in value.items():
+        if isinstance(v, dict):
+            out.update({(key, j): k for j, k in v.items()})
+        elif isinstance(key, tuple) and len(key) == 2:
+            out[key] = v
+        else:
+            raise ValueError(
+                "membrane_selectivity must be {mem: {ion: K}} or {(mem, ion): K}"
+            )
+    for (mem, j), k in out.items():
+        if mem not in ("cem", "aem"):
+            raise ValueError(f"membrane_selectivity: unknown membrane {mem!r}")
+        if not float(k) > 0:
+            raise ValueError(f"membrane_selectivity[{mem}, {j}] must be > 0")
+    return {key: float(k) for key, k in out.items()}
+
+
+_selectivity_dict.domain_name = lambda: "None or dict {mem: {ion: K}}"
+
+
+# Ion and membrane data. Sources, table/page locations and derivations for every value
+# are in the parameter-source table (kurby/docs/ion_properties_sources.xlsx). Tags:
+#   CRC  CRC Handbook of Chemistry and Physics, "Ionic Conductivity and Diffusion at
+#        Infinite Dilution" (P. Vanysek): equivalent conductivity, aqueous diffusivity
+#   S19  Sarapulova et al., Membranes 9 (2019) 84, Table 4 (Neosepta CMX, gel phase)
+#   S21  Sarapulova et al., Int. J. Mol. Sci. 22 (2021) 1415, Table 3 (Neosepta AMX)
+#   L20  Luo, Roghmans, Wessling, J. Membr. Sci. 597 (2020) 117645, Tables 3-4 (CMX)
+#   E25  Elozeiri et al., J. Membr. Sci. 718 (2025) 123636, Table 1
+#   M22  Mubita et al., Sep. Purif. Technol. 292 (2022) 120944, Tables 1-2 (AMX)
+# Units: molar mass g/mol; equivalent conductivity S cm2/eq (per equivalent, e.g.
+# 1/2 Mg2+); diffusion_coefficient 1e-9 m2/s (25 C, infinite dilution);
+# membrane_diffusion_coefficient 1e-10 m2/s (counter-ion in a standard homogeneous
+# CEM/AEM, used for both membranes); drag_factor = D_aq / D_m; electrical_mobility
+# 1e-8 m2/(V s) = |z| F D_aq / RT (Einstein relation, as in MCAS); selectivity_ref:
+# permselectivity relative to Na+ (cations) or Cl- (anions), (J_i/c_i)/(J_ref/c_ref),
+# used for the fixed (nominal) membrane transport numbers. "estimate" and
+# "placeholder" mark values without a direct measurement (see the source table).
 ION_PROPERTIES = {
     "Na_+": {
         "charge": 1,
-        "molar_mass": 22.99,  # g/mol
-        "equivalent_conductivity": 50.1,  # S cm2/eq
-        "diffusion_coefficient": 1.33,  # 10^-9 m2/s (bulk aqueous)
-        "membrane_diffusion_coefficient": 0.60,  # 10^-10 m2/s (membrane-phase)
-        "drag_factor": 22.2,  # D_aq / D_m
-        "electrical_mobility": 5.19,  # 10^-8 m2/(V s)
-        "selectivity_ref": 1.0,  # Reference cation
-    },
-    "Mg_2+": {
-        "charge": 2,
-        "molar_mass": 24.31,
-        "equivalent_conductivity": 53.0,
-        "diffusion_coefficient": 0.71,
-        "membrane_diffusion_coefficient": 0.16,
-        "drag_factor": 44.4,
-        "electrical_mobility": 2.75,
-        "selectivity_ref": 1.8,
-    },
-    "Ca_2+": {
-        "charge": 2,
-        "molar_mass": 40.08,
-        "equivalent_conductivity": 59.5,
-        "diffusion_coefficient": 0.79,
-        "membrane_diffusion_coefficient": 0.18,
-        "drag_factor": 44.4,
-        "electrical_mobility": 3.08,
-        "selectivity_ref": 2.3,
+        "molar_mass": 22.99,
+        "equivalent_conductivity": 50.08,  # CRC
+        "diffusion_coefficient": 1.334,  # CRC
+        "membrane_diffusion_coefficient": 0.63,  # S19-T4 (CMX, measured)
+        "drag_factor": 21.2,
+        "electrical_mobility": 5.192,
+        "selectivity_ref": 1.0,  # reference cation
     },
     "K_+": {
         "charge": 1,
-        "molar_mass": 39.10,
-        "equivalent_conductivity": 73.5,
-        "diffusion_coefficient": 1.96,
-        "membrane_diffusion_coefficient": 0.88,
-        "drag_factor": 22.2,
-        "electrical_mobility": 7.62,
-        "selectivity_ref": 1.2,
+        "molar_mass": 39.098,
+        "equivalent_conductivity": 73.48,  # CRC
+        "diffusion_coefficient": 1.957,  # CRC
+        "membrane_diffusion_coefficient": 0.94,  # L20-T4 (CMX kappa_K/kappa_Na x D_Na)
+        "drag_factor": 20.8,
+        "electrical_mobility": 7.617,
+        "selectivity_ref": 1.43,  # L20-T3 (CMX, ED)
+    },
+    "Li_+": {
+        "charge": 1,
+        "molar_mass": 6.94,
+        "equivalent_conductivity": 38.66,  # CRC
+        "diffusion_coefficient": 1.029,  # CRC
+        "membrane_diffusion_coefficient": 0.49,  # estimate: D_Na x D_inf ratio
+        "drag_factor": 21.0,
+        "electrical_mobility": 4.005,
+        "selectivity_ref": 0.77,  # estimate: D_mem ratio
     },
     "H_+": {
         "charge": 1,
         "molar_mass": 1.008,
-        "equivalent_conductivity": 350.0,
-        "diffusion_coefficient": 9.31,
-        "membrane_diffusion_coefficient": 4.19,
-        "drag_factor": 22.2,
-        "electrical_mobility": 36.25,
-        "selectivity_ref": 2.5,
+        "equivalent_conductivity": 349.65,  # CRC
+        "diffusion_coefficient": 9.311,  # CRC
+        "membrane_diffusion_coefficient": 4.4,  # estimate: D_Na x D_inf ratio
+        "drag_factor": 21.2,
+        "electrical_mobility": 36.24,
+        "selectivity_ref": 2.5,  # placeholder
     },
-    "Cl_-": {
-        "charge": -1,
-        "molar_mass": 35.45,
-        "equivalent_conductivity": 76.3,
-        "diffusion_coefficient": 2.03,
-        "membrane_diffusion_coefficient": 0.91,
-        "drag_factor": 22.2,
-        "electrical_mobility": 7.91,
-        "selectivity_ref": 1.0,
-    },
-    "SO4_2-": {
-        "charge": -2,
-        "molar_mass": 96.06,
-        "equivalent_conductivity": 80.0,
-        "diffusion_coefficient": 1.06,
-        "membrane_diffusion_coefficient": 0.24,
-        "drag_factor": 44.4,
-        "electrical_mobility": 4.15,
-        "selectivity_ref": 1.6,
-    },
-    # Ba2+ and Sr2+: limiting conductivity and D from standard tables; membrane
-    # diffusivity from the divalent drag factor; selectivity above Ca2+ (placeholder)
-    "Ba_2+": {
+    "Mg_2+": {
         "charge": 2,
-        "molar_mass": 137.33,
-        "equivalent_conductivity": 63.6,
-        "diffusion_coefficient": 0.847,
-        "membrane_diffusion_coefficient": 0.19,
-        "drag_factor": 44.4,
-        "electrical_mobility": 3.30,
-        "selectivity_ref": 3.5,
+        "molar_mass": 24.305,
+        "equivalent_conductivity": 53.0,  # CRC
+        "diffusion_coefficient": 0.706,  # CRC
+        "membrane_diffusion_coefficient": 0.051,  # L20-T4 (CMX kappa_Mg/(2 kappa_Na) x D_Na)
+        "drag_factor": 138.4,
+        "electrical_mobility": 5.496,
+        "selectivity_ref": 1.34,  # L20-T3 (CMX, ED)
+    },
+    "Ca_2+": {
+        "charge": 2,
+        "molar_mass": 40.078,
+        "equivalent_conductivity": 59.47,  # CRC
+        "diffusion_coefficient": 0.792,  # CRC
+        "membrane_diffusion_coefficient": 0.078,  # E25-T1 correlation at D_Na
+        "drag_factor": 101.5,
+        "electrical_mobility": 6.165,
+        "selectivity_ref": 2.3,  # placeholder
     },
     "Sr_2+": {
         "charge": 2,
         "molar_mass": 87.62,
-        "equivalent_conductivity": 59.4,
-        "diffusion_coefficient": 0.791,
-        "membrane_diffusion_coefficient": 0.18,
-        "drag_factor": 44.4,
-        "electrical_mobility": 3.08,
-        "selectivity_ref": 2.6,
+        "equivalent_conductivity": 59.4,  # CRC
+        "diffusion_coefficient": 0.791,  # CRC
+        "membrane_diffusion_coefficient": 0.078,  # estimate: Ca x D_inf ratio
+        "drag_factor": 101.4,
+        "electrical_mobility": 6.157,
+        "selectivity_ref": 2.6,  # placeholder
+    },
+    "Ba_2+": {
+        "charge": 2,
+        "molar_mass": 137.33,
+        "equivalent_conductivity": 63.6,  # CRC
+        "diffusion_coefficient": 0.847,  # CRC
+        "membrane_diffusion_coefficient": 0.083,  # estimate: Ca x D_inf ratio
+        "drag_factor": 102.0,
+        "electrical_mobility": 6.593,
+        "selectivity_ref": 3.5,  # placeholder
     },
     "Mn_2+": {
         "charge": 2,
-        "molar_mass": 54.94,
-        "equivalent_conductivity": 53.5,
-        "diffusion_coefficient": 0.712,
-        "membrane_diffusion_coefficient": 0.16,
-        "drag_factor": 44.4,
-        "electrical_mobility": 2.77,
-        "selectivity_ref": 2.0,
+        "molar_mass": 54.938,
+        "equivalent_conductivity": 53.5,  # CRC
+        "diffusion_coefficient": 0.712,  # CRC
+        "membrane_diffusion_coefficient": 0.051,  # estimate: Mg x D_inf ratio
+        "drag_factor": 139.6,
+        "electrical_mobility": 5.542,
+        "selectivity_ref": 2.0,  # placeholder
     },
     "Fe_2+": {
         "charge": 2,
-        "molar_mass": 55.85,
-        "equivalent_conductivity": 54.0,
-        "diffusion_coefficient": 0.719,
-        "membrane_diffusion_coefficient": 0.16,
-        "drag_factor": 44.4,
-        "electrical_mobility": 2.80,
-        "selectivity_ref": 2.0,
+        "molar_mass": 55.845,
+        "equivalent_conductivity": 54.0,  # CRC
+        "diffusion_coefficient": 0.719,  # CRC
+        "membrane_diffusion_coefficient": 0.052,  # estimate: Mg x D_inf ratio
+        "drag_factor": 138.3,
+        "electrical_mobility": 5.597,
+        "selectivity_ref": 2.0,  # placeholder
+    },
+    "Cl_-": {
+        "charge": -1,
+        "molar_mass": 35.45,
+        "equivalent_conductivity": 76.31,  # CRC
+        "diffusion_coefficient": 2.032,  # CRC
+        "membrane_diffusion_coefficient": 0.7,  # S21-T3 (AMX, measured)
+        "drag_factor": 29.0,
+        "electrical_mobility": 7.909,
+        "selectivity_ref": 1.0,  # reference anion
+    },
+    "SO4_2-": {
+        "charge": -2,
+        "molar_mass": 96.06,
+        "equivalent_conductivity": 80.0,  # CRC
+        "diffusion_coefficient": 1.065,  # CRC
+        "membrane_diffusion_coefficient": 0.21,  # S21-T3 (AMX, D_SO4/D_Cl = 0.3)
+        "drag_factor": 50.7,
+        "electrical_mobility": 8.29,
+        "selectivity_ref": 1.6,  # placeholder
+    },
+    "NO3_-": {
+        "charge": -1,
+        "molar_mass": 62.004,
+        "equivalent_conductivity": 71.42,  # CRC
+        "diffusion_coefficient": 1.902,  # CRC
+        "membrane_diffusion_coefficient": 0.8,  # M22-T2 (reduction factors) x D_Cl
+        "drag_factor": 23.8,
+        "electrical_mobility": 7.403,
+        "selectivity_ref": 4.4,  # M22-T1 (exp(mu)) x D ratio
     },
     "HCO3_-": {
         "charge": -1,
-        "molar_mass": 61.02,
-        "equivalent_conductivity": 44.5,
-        "diffusion_coefficient": 1.19,
-        "membrane_diffusion_coefficient": 0.54,
-        "drag_factor": 22.2,
-        "electrical_mobility": 4.61,
-        "selectivity_ref": 0.8,
+        "molar_mass": 61.017,
+        "equivalent_conductivity": 44.5,  # CRC
+        "diffusion_coefficient": 1.185,  # CRC
+        "membrane_diffusion_coefficient": 0.41,  # estimate: Cl x D_inf ratio
+        "drag_factor": 28.9,
+        "electrical_mobility": 4.612,
+        "selectivity_ref": 0.8,  # placeholder
     },
     "CO3_2-": {
         "charge": -2,
-        "molar_mass": 60.01,
-        "equivalent_conductivity": 69.3,
-        "diffusion_coefficient": 0.92,
-        "membrane_diffusion_coefficient": 0.21,
-        "drag_factor": 44.4,
-        "electrical_mobility": 3.59,
-        "selectivity_ref": 1.3,
+        "molar_mass": 60.009,
+        "equivalent_conductivity": 69.3,  # CRC
+        "diffusion_coefficient": 0.923,  # CRC
+        "membrane_diffusion_coefficient": 0.18,  # estimate: SO4 x D_inf ratio
+        "drag_factor": 51.3,
+        "electrical_mobility": 7.185,
+        "selectivity_ref": 1.3,  # placeholder
     },
     "OH_-": {
         "charge": -1,
-        "molar_mass": 17.01,
-        "equivalent_conductivity": 198.0,
-        "diffusion_coefficient": 5.27,
-        "membrane_diffusion_coefficient": 2.37,
-        "drag_factor": 22.2,
-        "electrical_mobility": 20.55,
-        "selectivity_ref": 1.5,
+        "molar_mass": 17.007,
+        "equivalent_conductivity": 198.0,  # CRC
+        "diffusion_coefficient": 5.273,  # CRC
+        "membrane_diffusion_coefficient": 1.82,  # estimate: Cl x D_inf ratio
+        "drag_factor": 29.0,
+        "electrical_mobility": 20.523,
+        "selectivity_ref": 1.5,  # placeholder
     },
 }
 
@@ -706,6 +794,24 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             """,
         ),
     )
+    CONFIG.declare(
+        "membrane_selectivity",
+        ConfigValue(
+            default=None,
+            domain=_selectivity_dict,
+            description="Specific counter-ion selectivity coefficients K_j of the membranes",
+            doc="""
+            {"cem": {ion: K}, "aem": {ion: K}} (or {(mem, ion): K}); ions not given
+            have K = 1 (ideal Donnan partition). K_j multiplies the Donnan partition
+            of ion j into the membrane (section 2 of the module docstring), so the
+            membrane prefers ions with larger K_j; only ratios within a membrane
+            matter. With MembraneChargeModel.none it multiplies selectivity_ref in the
+            fixed transport numbers. The values fix membrane_selectivity_coefficient
+            (Donnan), which can also be changed after build or fitted to a measured
+            permselectivity with fit_membrane_selectivity.
+            """,
+        ),
+    )
 
     def _resolve_config(self):
         """Fill in the options whose default depends on membrane_charge_model"""
@@ -748,6 +854,15 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 "Donnan transport numbers / membrane-phase diffusion enter through the "
                 "zero-current mass-transfer constraints; set "
                 "electroneutral_membrane_diffusion=True."
+            )
+
+        sel = cfg.membrane_selectivity or {}
+        unknown = sorted(
+            {j for (_, j) in sel} - set(cfg.default_property_package.ion_set)
+        )
+        if unknown:
+            raise ConfigurationError(
+                f"membrane_selectivity: {unknown} not in the property package ion set"
             )
 
     def build(self):
@@ -1055,8 +1170,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
 
             t_ref = 1 / (1 + sum_j K_j z_j c_j / (z_ref c_ref)),   t_j = t_ref K_j z_j c_j / (z_ref c_ref)
 
-        and likewise for the AEM with ``ref_anion``; co-ions get 0. Membrane-phase
-        diffusivities are ``ION_PROPERTIES[ion]["membrane_diffusion_coefficient"]``.
+        and likewise for the AEM with ``ref_anion``; co-ions get 0. Here K_j is
+        ``selectivity_ref`` times the membrane's specific selectivity coefficient
+        (``membrane_selectivity``, default 1) relative to that of the reference ion.
+        Membrane-phase diffusivities are
+        ``ION_PROPERTIES[ion]["membrane_diffusion_coefficient"]``.
         Fixes ``unit.ion_trans_number_membrane`` and ``unit.solute_diffusivity_membrane``
         for every ion and sets their scaling factors.
 
@@ -1094,24 +1212,38 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         for mem, ref, sign in [("cem", ref_cation, 1), ("aem", ref_anion, -1)]:
             counter = [j for j in ions if ION_PROPERTIES[j]["charge"] * sign > 0]
             if ref not in counter or conc[ref] <= 0:
-                raise ConfigurationError(
-                    f"Reference counter-ion {ref} for the {mem.upper()} must be present "
-                    "with a positive concentration."
+                # e.g. a Li/Mg brine without Na+: use the most abundant counter-ion
+                # (selectivity_ref values are taken relative to it below)
+                present = [j for j in counter if conc[j] > 0]
+                if not present:
+                    raise ConfigurationError(
+                        f"No counter-ion of the {mem.upper()} with a positive "
+                        "concentration."
+                    )
+                ref = max(
+                    present, key=lambda j: abs(ION_PROPERTIES[j]["charge"]) * conc[j]
                 )
             z_ref = abs(ION_PROPERTIES[ref]["charge"])
 
             def ratio(j):
                 return abs(ION_PROPERTIES[j]["charge"]) * conc[j] / (z_ref * conc[ref])
 
+            def sel(j):
+                return (
+                    ION_PROPERTIES[j]["selectivity_ref"]
+                    * self.selectivity_coefficient(mem, j)
+                    / (
+                        ION_PROPERTIES[ref]["selectivity_ref"]
+                        * self.selectivity_coefficient(mem, ref)
+                    )
+                )
+
             others = [j for j in counter if j != ref]
-            t_ref = 1.0 / (
-                1.0
-                + sum(ION_PROPERTIES[j]["selectivity_ref"] * ratio(j) for j in others)
-            )
+            t_ref = 1.0 / (1.0 + sum(sel(j) * ratio(j) for j in others))
             t = {j: 0.0 for j in ions}
             t[ref] = round(t_ref, 4)
             for j in others:
-                t[j] = round(t_ref * ION_PROPERTIES[j]["selectivity_ref"] * ratio(j), 4)
+                t[j] = round(t_ref * sel(j) * ratio(j), 4)
             result[mem] = t
 
         for j in ions:
@@ -1129,6 +1261,128 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 dvar.fix(result["D_m_si"][j])
                 iscale.set_scaling_factor(dvar, 1 / result["D_m_si"][j])
         return result
+
+    def selectivity_coefficient(self, mem, j):
+        """Specific selectivity coefficient K_j of ion j in membrane mem: the value of
+        membrane_selectivity_coefficient (Donnan) or of the membrane_selectivity
+        option, 1 if not given."""
+        if self.find_component("membrane_selectivity_coefficient") is not None:
+            return value(self.membrane_selectivity_coefficient[mem, j])
+        return (self.config.membrane_selectivity or {}).get((mem, j), 1.0)
+
+    def fit_membrane_selectivity(
+        self, mem, ion, ref_ion, P, conc_mol_m3, fix=True, update_transport=True
+    ):
+        """Set K of ``ion`` in membrane ``mem`` so the model reproduces a measured
+        permselectivity ``P`` = (J_ion/c_ion)/(J_ref/c_ref) against ``ref_ion``.
+
+        The fit is for the Donnan membrane phase in equilibrium with the reference
+        solution ``conc_mol_m3`` ({ion: mol/m3}, charge balanced; the test solution
+        of the measurement), i.e. without concentration polarization: P should come
+        from a measurement at low current density in a well-mixed cell. With the
+        Donnan transport numbers tbar_j ~ z_j^2 Dbar_j cbar_j,
+
+            P = z_A Dbar_A K_A exp(-z_A y_D) / (z_B Dbar_B K_B exp(-z_B y_D)),
+
+        where y_D depends on K_A through the membrane electroneutrality; both are
+        solved together. K of ``ref_ion`` and of every other ion is kept.
+
+        Args:
+            mem: "cem" or "aem".
+            ion, ref_ion: counter-ions of ``mem`` (A and B above).
+            P: measured permselectivity of ion over ref_ion (molar flux basis).
+            conc_mol_m3: reference solution composition, mol/m3.
+            fix: fix membrane_selectivity_coefficient[mem, ion] to the result.
+            update_transport: recompute the nominal (fixed) transport numbers.
+
+        Returns:
+            K of ``ion``.
+        """
+        if self.config.membrane_charge_model != MembraneChargeModel.donnan:
+            raise ConfigurationError(
+                "fit_membrane_selectivity requires MembraneChargeModel.donnan; with "
+                "fixed transport numbers set the membrane_selectivity option."
+            )
+        for j in (ion, ref_ion):
+            if not self._is_counter_ion(mem, j):
+                raise ConfigurationError(f"{j} is not a counter-ion of the {mem}")
+        X = value(self.fixed_charge_concentration[mem])
+        D = {
+            j: value(self.unit.solute_diffusivity_membrane[mem, j]) for j in conc_mol_m3
+        }
+        z = {j: value(self._z(j)) for j in conc_mol_m3}
+        K = {j: self.selectivity_coefficient(mem, j) for j in conc_mol_m3}
+        zA, zB = z[ion], z[ref_ion]
+
+        def K_ion(y):
+            return (
+                P
+                * zB
+                * D[ref_ion]
+                * K[ref_ion]
+                / (zA * D[ion])
+                * math.exp((zA - zB) * y)
+            )
+
+        def residual(y):
+            k = dict(K, **{ion: K_ion(y)})
+            return (
+                sum(
+                    z[j] * k[j] * c * math.exp(-z[j] * y)
+                    for j, c in conc_mol_m3.items()
+                )
+                - MEM_SIGN[mem] * X
+            )
+
+        # residual is monotonic in y; bracket on the side of the fixed-charge sign
+        lo, hi = (-40.0, 0.0) if mem == "cem" else (0.0, 40.0)
+        if residual(lo) * residual(hi) > 0:
+            raise ValueError("fit_membrane_selectivity: no Donnan solution found")
+        for _ in range(200):
+            mid = 0.5 * (lo + hi)
+            if residual(lo) * residual(mid) <= 0:
+                hi = mid
+            else:
+                lo = mid
+        k = K_ion(0.5 * (lo + hi))
+        if fix:
+            self.membrane_selectivity_coefficient[mem, ion].fix(k)
+            if update_transport:
+                self.calculate_membrane_transport_numbers()
+        return k
+
+    def membrane_permselectivity(self, mem, ion, ref_ion, conc_mol_m3):
+        """Permselectivity (J_ion/c_ion)/(J_ref/c_ref) the Donnan membrane phase gives
+        in equilibrium with ``conc_mol_m3`` (no polarization); the inverse of
+        fit_membrane_selectivity."""
+        X = value(self.fixed_charge_concentration[mem])
+        z = {j: value(self._z(j)) for j in conc_mol_m3}
+        K = {j: self.selectivity_coefficient(mem, j) for j in conc_mol_m3}
+        D = {
+            j: value(self.unit.solute_diffusivity_membrane[mem, j]) for j in conc_mol_m3
+        }
+
+        def residual(y):
+            return (
+                sum(
+                    z[j] * K[j] * c * math.exp(-z[j] * y)
+                    for j, c in conc_mol_m3.items()
+                )
+                - MEM_SIGN[mem] * X
+            )
+
+        lo, hi = (-40.0, 0.0) if mem == "cem" else (0.0, 40.0)
+        for _ in range(200):
+            mid = 0.5 * (lo + hi)
+            if residual(lo) * residual(mid) <= 0:
+                hi = mid
+            else:
+                lo = mid
+        y = 0.5 * (lo + hi)
+        zA, zB = z[ion], z[ref_ion]
+        return (zA * D[ion] * K[ion] * math.exp(-zA * y)) / (
+            zB * D[ref_ion] * K[ref_ion] * math.exp(-zB * y)
+        )
 
     # ------------------------------------------------------------------ #
     # helpers
@@ -1214,10 +1468,24 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             doc="Membrane-phase ion concentration at a membrane face",
         )
 
+        sel = self.config.membrane_selectivity or {}
+        self.membrane_selectivity_coefficient = Var(
+            mems,
+            ions,
+            initialize=lambda b, mem, j: sel.get((mem, j), 1.0),
+            bounds=(1e-8, None),
+            units=pyunits.dimensionless,
+            doc="Specific selectivity coefficient K_j of the Donnan partition "
+            "(1 = ideal; set by the membrane_selectivity option)",
+        )
+        self.membrane_selectivity_coefficient.fix()
+
         @self.Expression(self.membrane_face_set, time, self.length_domain, ions)
         def conc_membrane_donnan(b, mem, side, t, x, j):
-            return unit.conc_mem_surf_mol_x[mem, side, t, x, j] * exp(
-                -self._z(j) * b.donnan_potential_dimensionless[mem, side, t, x]
+            return (
+                b.membrane_selectivity_coefficient[mem, j]
+                * unit.conc_mem_surf_mol_x[mem, side, t, x, j]
+                * exp(-self._z(j) * b.donnan_potential_dimensionless[mem, side, t, x])
             )
 
         @self.Constraint(self.membrane_face_set, time, self.length_domain)
@@ -2190,6 +2458,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             for mem in unit.membrane_set:
                 key = f"{mem.upper()} membrane phase (Donnan)"
                 state[key] = {"Fixed charge": self.fixed_charge_concentration[mem]}
+                for j in ions:
+                    if value(self.membrane_selectivity_coefficient[mem, j]) != 1:
+                        state[key][f"Selectivity coefficient K {j}"] = (
+                            self.membrane_selectivity_coefficient[mem, j]
+                        )
                 for side, label in [(CONC_SIDE[mem], "conc."), (DIL_SIDE[mem], "dil.")]:
                     state[key][f"Donnan potential, {label} face (outlet)"] = (
                         self.donnan_potential[mem, side, t0, xL]

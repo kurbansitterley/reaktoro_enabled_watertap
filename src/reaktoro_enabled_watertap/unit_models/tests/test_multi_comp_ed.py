@@ -15,6 +15,7 @@ from pyomo.environ import (
     ConcreteModel,
     TransformationFactory,
     assert_optimal_termination,
+    units as pyunits,
     value,
 )
 from idaes.core import FlowsheetBlock
@@ -36,6 +37,7 @@ from reaktoro_pse.core.util_classes.cyipopt_solver import (
 from reaktoro_enabled_watertap.unit_models.multi_comp_ed_unit import (
     CONC_SIDE,
     DIL_SIDE,
+    ION_PROPERTIES,
     MEM_SIGN,
     ConcentrateDLThicknessMethod,
     InterfaceChargeBalance,
@@ -80,7 +82,7 @@ def build_case_ed(water="ed_test", reconcile_using_reaktoro=False, pE=None):
     return m
 
 
-def build_and_solve(**unit_kwargs):
+def build_and_solve(voltage=6, **unit_kwargs):
     # expected values in these tests were validated with WaterTAP's InitialValue
     # limiting current (500 A/m2 at the inlet); the unit default is Empirical
     unit_kwargs.setdefault(
@@ -105,7 +107,7 @@ def build_and_solve(**unit_kwargs):
             "flow_mol_phase_comp", sf, index=("Liq", ion)
         )
     m.fs.ed.fix_and_scale()
-    m.fs.ed.unit.voltage_applied.fix(6)
+    m.fs.ed.unit.voltage_applied.fix(voltage)
     iscale.calculate_scaling_factors(m)
     m.fs.feed.initialize()
 
@@ -243,7 +245,10 @@ def test_ed_config_errors(options):
 @pytest.mark.core
 @pytest.mark.component
 def test_ed_interface_scaling():
-    m = build_and_solve(membrane_charge_model=MembraneChargeModel.none)
+    # fixed transport numbers cannot follow Ca2+ depletion: with the literature
+    # membrane diffusivities (low divalent back-diffusion) the diluate runs out of
+    # Ca2+ above ~5.5 V, so this case runs at 5 V
+    m = build_and_solve(voltage=5, membrane_charge_model=MembraneChargeModel.none)
     ed = m.fs.ed
     unit = ed.unit
     t, xL = 0, ed.length_domain.last()
@@ -291,16 +296,16 @@ def test_ed_interface_scaling():
         assert value(unit.find_component(cv).pH) == pytest.approx(7.2, abs=1e-6)
         assert value(prod.product.pH) == pytest.approx(7.2, abs=1e-6)
     assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
-        0.4542, rel=1e-2
+        0.4210, rel=1e-2
     )
     assert value(ed.scaling_tendency["cem", "Gypsum"]) == pytest.approx(
-        0.3231, rel=1e-2
+        0.2944, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Calcite"]) == pytest.approx(
-        0.3817, rel=1e-2
+        0.3637, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Gypsum"]) == pytest.approx(
-        0.3015, rel=1e-2
+        0.2774, rel=1e-2
     )
 
 
@@ -320,10 +325,10 @@ def test_ed_track_pE():
     # the scaling blocks take pE as an input; calcite and gypsum are not redox
     # sensitive at pE 4, so the results match test_ed_donnan_scaling
     assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
-        0.3678, rel=1e-2
+        0.3564, rel=1e-2
     )
     assert value(ed.scaling_tendency["cem", "Gypsum"]) == pytest.approx(
-        0.2872, rel=1e-2
+        0.2807, rel=1e-2
     )
     state = ed.get_model_state_dict()["ED operation"]
     assert value(state["Concentrate (brine) pE"]) == pytest.approx(4, abs=1e-8)
@@ -371,12 +376,12 @@ def test_ed_donnan_scaling():
     for mem, j in [("cem", "Ca_2+"), ("aem", "SO4_2-")]:
         c_bulk = value(unit.diluate.properties[t, xL].conc_mol_phase_comp["Liq", j])
         c_face = value(unit.conc_mem_surf_mol_x[mem, DIL_SIDE[mem], t, xL, j])
-        assert 0 < c_face < 0.3 * c_bulk
+        assert 0 < c_face < 0.5 * c_bulk
     assert value(ed.membrane_trans_number_x["cem", t, x0, "Ca_2+"]) == pytest.approx(
-        0.1028, rel=1e-2
+        0.0849, rel=1e-2
     )
     assert value(ed.membrane_trans_number_x["aem", t, x0, "SO4_2-"]) == pytest.approx(
-        0.2923, rel=1e-2
+        0.3014, rel=1e-2
     )
 
     # area and productivity metrics
@@ -399,7 +404,7 @@ def test_ed_donnan_scaling():
     ) / (xs[-1] - xs[0])
     max_flux = i_avg / 96485.33212 * 3600  # eq/(m2 h)
     assert 0.5 * max_flux < value(ed.salt_removal_flux) < max_flux
-    assert value(ed.product_salinity) == pytest.approx(5.9557, rel=1e-3)
+    assert value(ed.product_salinity) == pytest.approx(5.9450, rel=1e-3)
 
     # post-solve scaling profile: the outlet node reproduces the in-model value, the
     # model state is restored, and polarization raises the surface above the bulk
@@ -413,16 +418,16 @@ def test_ed_donnan_scaling():
         assert min(vals) <= prof["inlet_outlet_average"][mem, s] <= max(vals)
         assert vals[0] > prof["bulk"][s][0]
     assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
-        0.3678, rel=1e-2
+        0.3564, rel=1e-2
     )
     assert value(ed.scaling_tendency["cem", "Gypsum"]) == pytest.approx(
-        0.2872, rel=1e-2
+        0.2807, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Calcite"]) == pytest.approx(
-        0.3348, rel=1e-2
+        0.3233, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Gypsum"]) == pytest.approx(
-        0.2843, rel=1e-2
+        0.2769, rel=1e-2
     )
 
     # Higher voltage: Ca2+ keeps being removed, and its transport number falls as it is
@@ -441,5 +446,201 @@ def test_ed_donnan_scaling():
     assert ca_dil_10V < 0.8 * ca_dil_6V
     t_ca_10V = value(ed.membrane_trans_number_x["cem", t, xL, "Ca_2+"])
     assert t_ca_10V < t_ca_6V
-    assert t_ca_10V == pytest.approx(0.0453, rel=1e-2)
-    assert value(ed.product_salinity) == pytest.approx(3.5565, rel=1e-3)
+    assert t_ca_10V == pytest.approx(0.0478, rel=1e-2)
+    assert value(ed.product_salinity) == pytest.approx(3.5460, rel=1e-3)
+
+
+# --------------------------------------------------------------------------------- #
+# Ion-selective membranes (membrane_selectivity / fit_membrane_selectivity)
+# --------------------------------------------------------------------------------- #
+LI_MG_FEED = {"Li_+": 10.0, "Mg_2+": 10.0, "Cl_-": 30.0}  # mol/m3
+LI_MG_FLOW = 0.08726346  # L/s
+# P_Li/Mg = 4.6 implied by Yang et al., Membranes 11 (2021) 351, section 3.4
+# (Neosepta CIMS: P_K/Mg 5.36, quoted from the authors' earlier work, and P_K/Li 1.16;
+# ED at 5 mA/cm2 in 0.05 M equimolar binary chloride mixtures, read here as 0.05 M of
+# each salt), fitted at that reference solution
+LI_MG_P = 4.6
+LI_MG_REF = {"Li_+": 50.0, "Mg_2+": 50.0, "Cl_-": 150.0}
+
+
+def build_li_mg_ed(membrane_selectivity=None, voltage=2.0):
+    """Li/Mg chloride feed (no Reaktoro) with a Donnan ED unit"""
+    ions = list(LI_MG_FEED)
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock()
+    m.fs.properties = MCASParameterBlock(
+        solute_list=ions,
+        mw_data={
+            "H2O": 18e-3,
+            **{j: ION_PROPERTIES[j]["molar_mass"] * 1e-3 for j in ions},
+        },
+        diffusivity_data={
+            ("Liq", j): ION_PROPERTIES[j]["diffusion_coefficient"] * 1e-9 for j in ions
+        },
+        elec_mobility_data={
+            ("Liq", j): ION_PROPERTIES[j]["electrical_mobility"] * 1e-8 for j in ions
+        },
+        charge={j: ION_PROPERTIES[j]["charge"] for j in ions},
+        activity_coefficient_model=ActivityCoefficientModel.ideal,
+        density_calculation=DensityCalculation.constant,
+    )
+    m.fs.feed = MultiCompFeed(
+        default_property_package=m.fs.properties,
+        ion_concentrations={
+            j: LI_MG_FEED[j] * ION_PROPERTIES[j]["molar_mass"] * pyunits.mg / pyunits.L
+            for j in ions
+        },
+        pH=7,
+        temperature=298.15,
+        volumetric_flowrate=LI_MG_FLOW * pyunits.L / pyunits.s,
+    )
+    m.fs.feed.fix_and_scale()
+    m.fs.ed = MultiCompEDUnit(
+        default_property_package=m.fs.properties,
+        add_reaktoro_chemistry=False,
+        membrane_selectivity=membrane_selectivity,
+        ed_options_dict={
+            "limiting_current_density_method": LimitingCurrentDensityMethod.InitialValue
+        },
+    )
+    m.fs.feed.outlet.connect_to(m.fs.ed.inlet)
+    TransformationFactory("network.expand_arcs").apply_to(m)
+    q = LI_MG_FLOW * 1e-3  # m3/s
+    m.fs.properties.set_default_scaling(
+        "flow_mol_phase_comp", 1 / (q * 55.5e3), index=("Liq", "H2O")
+    )
+    for j in ions:
+        m.fs.properties.set_default_scaling(
+            "flow_mol_phase_comp", 1 / (q * LI_MG_FEED[j]), index=("Liq", j)
+        )
+    m.fs.ed.fix_and_scale()
+    m.fs.ed.unit.voltage_applied.fix(voltage)
+    iscale.calculate_scaling_factors(m)
+    m.fs.feed.initialize()
+    return m
+
+
+def solve_li_mg(m):
+    assert degrees_of_freedom(m) == 0
+    m.fs.ed.initialize()
+    results = get_cyipopt_watertap_solver().solve(m)
+    assert_optimal_termination(results)
+    ed, unit = m.fs.ed, m.fs.ed.unit
+    t, x0, xL = 0, ed.length_domain.first(), ed.length_domain.last()
+
+    def c(props, j):
+        return value(props.conc_mol_phase_comp["Liq", j])
+
+    d0, dL = unit.diluate.properties[t, x0], unit.diluate.properties[t, xL]
+    cL = unit.concentrate.properties[t, xL]
+    tn = {j: value(ed.membrane_trans_number_x["cem", t, x0, j]) for j in LI_MG_FEED}
+    return {
+        # permselectivity from the solved inlet CEM transport numbers (Donnan)
+        "P_inlet": (tn["Li_+"] / c(d0, "Li_+")) / (tn["Mg_2+"] / (2 * c(d0, "Mg_2+"))),
+        "Li_removal": 1 - c(dL, "Li_+") / c(d0, "Li_+"),
+        "Mg_removal": 1 - c(dL, "Mg_2+") / c(d0, "Mg_2+"),
+        "conc_Li_Mg": c(cL, "Li_+") / c(cL, "Mg_2+"),
+    }
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_ed_selectivity_config():
+    m = build_case_ed()
+    m.fs.ed = MultiCompEDUnit(
+        default_property_package=m.fs.properties,
+        add_reaktoro_chemistry=False,
+        membrane_selectivity={"cem": {"Ca_2+": 0.5}, ("aem", "HCO3_-"): 2},
+    )
+    ed = m.fs.ed
+    assert ed.config.membrane_selectivity == {
+        ("cem", "Ca_2+"): 0.5,
+        ("aem", "HCO3_-"): 2.0,
+    }
+    K = ed.membrane_selectivity_coefficient
+    assert all(v.fixed for v in K.values())
+    assert value(K["cem", "Ca_2+"]) == 0.5
+    assert value(K["aem", "HCO3_-"]) == 2
+    assert value(K["cem", "Na_+"]) == 1
+    assert ed.selectivity_coefficient("cem", "Ca_2+") == 0.5
+
+    for bad in ({"xem": {"Na_+": 2}}, {"cem": {"Na_+": 0}}, {"cem": {"Na_+": -1}}):
+        with pytest.raises(ValueError):
+            m.fs.ed_bad = MultiCompEDUnit(
+                default_property_package=m.fs.properties,
+                add_reaktoro_chemistry=False,
+                membrane_selectivity=bad,
+            )
+    for charge_model in MembraneChargeModel:
+        with pytest.raises(ConfigurationError, match="Li_"):
+            m.fs.ed_bad = MultiCompEDUnit(
+                default_property_package=m.fs.properties,
+                add_reaktoro_chemistry=False,
+                membrane_charge_model=charge_model,
+                membrane_selectivity={"cem": {"Li_+": 2}},
+            )
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_ed_selectivity_fixed_transport_numbers():
+    # with fixed transport numbers K_j multiplies selectivity_ref of ion j
+    t = {}
+    for k in (1, 3):
+        m = build_case_ed()
+        m.fs.ed = MultiCompEDUnit(
+            default_property_package=m.fs.properties,
+            add_reaktoro_chemistry=False,
+            membrane_charge_model=MembraneChargeModel.none,
+            membrane_selectivity={"cem": {"Ca_2+": k}},
+        )
+        assert m.fs.ed.find_component("membrane_selectivity_coefficient") is None
+        assert m.fs.ed.selectivity_coefficient("cem", "Ca_2+") == k
+        conc = {j: 10.0 for j in m.fs.ed.unit.ion_set}
+        res = m.fs.ed.calculate_membrane_transport_numbers(conc, units="mol/m3")
+        t[k] = res
+    ratio = lambda r: r["cem"]["Ca_2+"] / r["cem"]["Na_+"]
+    assert ratio(t[3]) == pytest.approx(3 * ratio(t[1]), rel=1e-3)
+    assert t[3]["aem"] == t[1]["aem"]
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_ed_li_mg_selectivity():
+    # standard CEM (K = 1): Mg2+ is preferred by the Donnan partition
+    m = build_li_mg_ed()
+    std = solve_li_mg(m)
+    assert std["P_inlet"] == pytest.approx(0.322, rel=1e-2)
+    assert std["Mg_removal"] > std["Li_removal"]
+    assert std["conc_Li_Mg"] < 1
+
+    # Li-selective CEM: fit K_Mg so that P_Li/Mg = 4.6 at the reference solution
+    m = build_li_mg_ed()
+    ed = m.fs.ed
+    assert ed.membrane_permselectivity(
+        "cem", "Li_+", "Mg_2+", LI_MG_REF
+    ) == pytest.approx(0.717, rel=1e-2)
+    k_mg = ed.fit_membrane_selectivity(
+        "cem", "Mg_2+", "Li_+", P=1 / LI_MG_P, conc_mol_m3=LI_MG_REF
+    )
+    assert k_mg == pytest.approx(0.0336, rel=1e-2)
+    assert ed.membrane_selectivity_coefficient["cem", "Mg_2+"].fixed
+    assert ed.membrane_permselectivity(
+        "cem", "Li_+", "Mg_2+", LI_MG_REF
+    ) == pytest.approx(LI_MG_P, rel=1e-6)
+    sel = solve_li_mg(m)
+    # the Donnan selectivity depends on concentration: at the dilute feed P_Li/Mg is
+    # lower than the 4.6 fitted at the reference solution
+    assert 1 < sel["P_inlet"] < LI_MG_P
+    assert sel["P_inlet"] == pytest.approx(1.814, rel=1e-2)
+    assert sel["Li_removal"] > sel["Mg_removal"]
+    assert sel["Li_removal"] == pytest.approx(0.2455, rel=1e-2)
+    assert sel["Mg_removal"] == pytest.approx(0.1499, rel=1e-2)
+    # Li is enriched relative to Mg in the concentrate (feed Li/Mg = 1)
+    assert sel["conc_Li_Mg"] > 1 > std["conc_Li_Mg"]
+
+    # the membrane_selectivity option gives the same model
+    m = build_li_mg_ed(membrane_selectivity={"cem": {"Mg_2+": k_mg}})
+    cfg = solve_li_mg(m)
+    for key, v in sel.items():
+        assert cfg[key] == pytest.approx(v, rel=1e-5)

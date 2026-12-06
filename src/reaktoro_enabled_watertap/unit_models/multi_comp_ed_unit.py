@@ -78,33 +78,22 @@ three layers of interfacial physics, in the order they are evaluated:
      Ca2+ cycle through the membrane (low current efficiency). ``solution`` is
      WaterTAP-like.
 
-   ``MembraneChargeModel.gouy_chapman``: fixed *surface* charge density sigma (``surface_charge_density``)
-   on the concentrate-side surfaces, balanced by a diffuse layer of counter-ions. c_int
-   is then the composition at the outer edge of the electric double layer (EDL); the
-   surface potential y0 = F psi0/RT follows from the Grahame equation
-
-       sigma^2 = 2 eps_r eps_0 R T * sum_j c_int,j (exp(-z_j y0) - 1)
-
-   and the contact concentrations from c_s,j = c_int,j exp(-z_j y0). Outputs: surface
-   potential, surface concentrations, surface pH (pH_s = pH + y0/ln10), Debye length.
-   Membrane transport numbers are the fixed ``ion_trans_number_membrane``.
-
    ``MembraneChargeModel.none``: no membrane charge model; fixed transport numbers, solution-driven
    back-diffusion.
 
 3. Reaktoro scaling tendency
    -------------------------
-   Reaktoro is given the *electroneutral* EDL-edge composition (c_int) on the
-   concentrate-side surface of each membrane at the channel outlet. Within the EDL (and
-   across a Donnan interface) each ion is in electrochemical equilibrium, so for any
-   neutral mineral M = sum_j nu_j ion_j (sum_j nu_j z_j = 0) the Boltzmann factors cancel
-   in the ion activity product:
+   Reaktoro is given the *electroneutral* interface composition (c_int) on the
+   concentrate-side surface of each membrane at the channel outlet. Across the Donnan
+   interface each ion is in electrochemical equilibrium, so for any neutral mineral
+   M = sum_j nu_j ion_j (sum_j nu_j z_j = 0) the Boltzmann factors cancel in the ion
+   activity product:
 
-       prod_j c_s,j^nu_j = prod_j c_int,j^nu_j * exp(-y0 * sum_j nu_j z_j) = prod_j c_int,j^nu_j
+       prod_j cbar_j^nu_j = prod_j c_int,j^nu_j * exp(-y_D * sum_j nu_j z_j) = prod_j c_int,j^nu_j
 
-   The saturation index at the charged surface (or inside the membrane) therefore equals
-   the saturation index at the EDL edge (ideal-solution limit). The same cancellation
-   applies to acid/base speciation. This is why the surface or membrane-phase
+   The saturation index inside the membrane (or within any double layer at its charged
+   surface) therefore equals the saturation index at the interface (ideal-solution limit). The same cancellation
+   applies to acid/base speciation. This is why the membrane-phase
    concentrations must *not* be passed to Reaktoro: they are not charge balanced, and
    reaktoro-pse would force them neutral by adding or removing the charge-balance
    element (Cl by default), which gives a wrong answer. The membrane charge changes the
@@ -154,7 +143,7 @@ Assumptions and limitations
   ``outlet_concentrate``) carry the feed pH. In reality removing HCO3- (but not
   CO2) lowers the diluate pH slightly and raises the concentrate pH; this is small
   below the limiting current.
-* Interface pH: the bulk pH of the feed (splitter) is used as the EDL-edge pH. Water
+* Interface pH: the bulk pH of the feed (splitter) is used as the interface pH. Water
   splitting near or above the limiting current is not modeled, so pH shifts caused by it
   (e.g. Mg(OH)2 on the diluate side of the AEM) are not captured.
 * ``ion_specific_surfaces`` defaults to all four faces with the Donnan model and to the
@@ -169,65 +158,55 @@ Assumptions and limitations
 * Scaling is evaluated at the channel outlet (last finite-element node), where the
   concentrate is most concentrated in co-current operation.
 """
-from reaktoro_enabled_watertap.utils.watertap_flowsheet_block import (
-    WaterTapFlowsheetBlockData,
-)
-from idaes.core.util.constants import Constants
-from idaes.models.unit_models import Feed, Product, Separator
-from idaes.core.util.initialization import propagate_state
-from idaes.core.util.model_statistics import degrees_of_freedom
+import math
+from enum import StrEnum
+
+from pyomo.common.config import ConfigValue, In
 from pyomo.environ import (
-    Var,
-    Set,
-    Param,
     Constraint,
-    value,
-    log,
-    # abs,
+    Expression,
+    Param,
+    Set,
+    Var,
+    check_optimal_termination,
+    exp,
     units as pyunits,
+    value,
 )
-from pyomo.common.config import ConfigValue
-from idaes.core import (
-    declare_process_block_class,
+from pyomo.network import Arc
+from pyomo.util.calc_var_value import calculate_variable_from_constraint
+
+from idaes.core import declare_process_block_class
+from idaes.core.util.constants import Constants
+from idaes.core.util.exceptions import ConfigurationError, InitializationError
+from idaes.core.util.initialization import propagate_state
+from idaes.core.util.misc import add_object_reference
+from idaes.core.util.model_statistics import degrees_of_freedom
+import idaes.core.util.scaling as iscale
+import idaes.logger as idaeslog
+
+from watertap.core.solvers import get_solver
+from watertap.unit_models.electrodialysis_1D import (
+    Electrodialysis1D,
+    ElectricalOperationMode,
+    FrictionFactorMethod,
+    HydraulicDiameterMethod,
+    LimitingCurrentDensityMethod,
+    PressureDropMethod,
 )
-from reaktoro_enabled_watertap.utils.reaktoro_utils import (
-    ViablePrecipitants,
-    ViableReagents,
-    ReaktoroOptionsContainer,
-)
-from idaes.core import UnitModelCostingBlock
-from reaktoro_enabled_watertap.utils import scale_utils as scu
+from reaktoro_pse.reaktoro_block import ReaktoroBlock
+
 from reaktoro_enabled_watertap.unit_models.multi_comp_ph_splitter import (
     SplitterPhUnit,
 )
-import idaes.core.util.scaling as iscale
-from watertap.unit_models.electrodialysis_1D import (
-    Electrodialysis1D,
-    LimitingCurrentDensityMethod,
-    ElectricalOperationMode,
-    PressureDropMethod,
-    FrictionFactorMethod,
-    HydraulicDiameterMethod,
+from reaktoro_enabled_watertap.utils.reaktoro_utils import (
+    ReaktoroOptionsContainer,
+    ViablePrecipitants,
+    ViableReagents,
 )
-
-from watertap.property_models.multicomp_aq_sol_prop_pack import (
-    MCASParameterBlock,
-    ActivityCoefficientModel,
-    DensityCalculation,
+from reaktoro_enabled_watertap.utils.watertap_flowsheet_block import (
+    WaterTapFlowsheetBlockData,
 )
-from watertap.core import ControlVolume1DBlock, InitializationMixin
-from reaktoro_pse.reaktoro_block import ReaktoroBlock
-from pyomo.network import Arc
-from idaes.core.util.misc import add_object_reference
-import math
-from enum import StrEnum
-from pyomo.environ import Expression, exp, sqrt
-from pyomo.common.config import In
-from pyomo.util.calc_var_value import calculate_variable_from_constraint
-from idaes.core.util.exceptions import ConfigurationError, InitializationError
-from pyomo.environ import check_optimal_termination
-from watertap.core.solvers import get_solver
-import idaes.logger as idaeslog
 
 _log = idaeslog.getLogger(__name__)
 
@@ -242,7 +221,6 @@ class MembraneChargeModel(StrEnum):
     """Model for the fixed charge of the ion exchange membranes"""
 
     donnan = "donnan"  # fixed-charge concentration in the membrane, Donnan equilibrium
-    gouy_chapman = "gouy_chapman"  # surface charge, Gouy-Chapman/Grahame double layer
     none = "none"  # no membrane charge model
 
 
@@ -376,6 +354,48 @@ ION_PROPERTIES = {
         "electrical_mobility": 4.15,
         "selectivity_ref": 1.6,
     },
+    # Ba2+ and Sr2+: limiting conductivity and D from standard tables; membrane
+    # diffusivity from the divalent drag factor; selectivity above Ca2+ (placeholder)
+    "Ba_2+": {
+        "charge": 2,
+        "molar_mass": 137.33,
+        "equivalent_conductivity": 63.6,
+        "diffusion_coefficient": 0.847,
+        "membrane_diffusion_coefficient": 0.19,
+        "drag_factor": 44.4,
+        "electrical_mobility": 3.30,
+        "selectivity_ref": 3.5,
+    },
+    "Sr_2+": {
+        "charge": 2,
+        "molar_mass": 87.62,
+        "equivalent_conductivity": 59.4,
+        "diffusion_coefficient": 0.791,
+        "membrane_diffusion_coefficient": 0.18,
+        "drag_factor": 44.4,
+        "electrical_mobility": 3.08,
+        "selectivity_ref": 2.6,
+    },
+    "Mn_2+": {
+        "charge": 2,
+        "molar_mass": 54.94,
+        "equivalent_conductivity": 53.5,
+        "diffusion_coefficient": 0.712,
+        "membrane_diffusion_coefficient": 0.16,
+        "drag_factor": 44.4,
+        "electrical_mobility": 2.77,
+        "selectivity_ref": 2.0,
+    },
+    "Fe_2+": {
+        "charge": 2,
+        "molar_mass": 55.85,
+        "equivalent_conductivity": 54.0,
+        "diffusion_coefficient": 0.719,
+        "membrane_diffusion_coefficient": 0.16,
+        "drag_factor": 44.4,
+        "electrical_mobility": 2.80,
+        "selectivity_ref": 2.0,
+    },
     "HCO3_-": {
         "charge": -1,
         "molar_mass": 61.02,
@@ -459,9 +479,13 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         "track_pE",
         ConfigValue(
             default=False,
+            domain=bool,
             description="if pE should be tracked in the model",
             doc="""
-                    Providing True will add pE variable to the model and track it
+            If True, pE is carried through the unit like pH: the inlet port takes the
+            feed pE (splitter), both outlets keep it (no redox chemistry in the
+            stack) and pass it downstream, and the scaling blocks use it as an input.
+            Upstream and downstream units must also be built with track_pE=True.
             """,
         ),
     )
@@ -631,10 +655,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             (fixed_charge_concentration variable) with Donnan equilibrium at all four
             membrane faces; gives membrane-phase concentrations, Donnan potentials and
             (by default) composition-dependent transport numbers.
-            MembraneChargeModel.gouy_chapman: fixed surface charge density (surface_charge_density
-            variable) with a Gouy-Chapman/Grahame double layer on the concentrate-side
-            surfaces; gives surface potential, contact concentrations, surface pH shift
-            and Debye length. Transport numbers are the fixed ion_trans_number_membrane.
             MembraneChargeModel.none: no membrane charge model.
             """,
         ),
@@ -744,14 +764,16 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 default_property_package=self.config.default_property_package,
                 outlet_ports=["splitter_outlet_diluate", "splitter_outlet_concentrate"],
                 splitter_initialization_guess=0.5,
+                track_pE=self.config.track_pE,
             )
             self.splitter.splitter.mixed_state[0].flow_vol_phase
             self.splitter.splitter.mixed_state[0].conc_mass_phase_comp
             self.splitter.splitter.mixed_state[0].flow_mass_phase_comp
+            inlet_vars = {"pH": self.splitter.splitter.pH}
+            if self.config.track_pE:
+                inlet_vars["pE"] = self.splitter.splitter.pE
             self.register_port(
-                "inlet",
-                self.splitter.splitter.find_component("inlet"),
-                {"pH": self.splitter.splitter.pH},
+                "inlet", self.splitter.splitter.find_component("inlet"), inlet_vars
             )
 
         else:
@@ -814,31 +836,33 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             # no speciation in the stack: both outlets keep the feed pH
             blk.eq_pH = Constraint(expr=blk.pH == self.splitter.splitter.pH)
 
+            outlet_vars = {"pH": blk.pH}
             if self.config.track_pE:
                 blk.pE = Var(
-                    # ["inlet", "outlet"],
                     initialize=0,
                     units=pyunits.dimensionless,
                     bounds=(None, None),
+                    doc=f"pE of the {cv} outlet stream",
                 )
+                blk.eq_pE = Constraint(expr=blk.pE == self.splitter.splitter.pE)
+                outlet_vars["pE"] = blk.pE
 
             # the channel inlets are fed internally by the splitter; the outlets carry
-            # pH so that downstream units (e.g. MultiCompProduct) receive it
+            # pH (and pE) so that downstream units (e.g. MultiCompProduct) receive it
             self.register_port(f"inlet_{cv}", self.unit.find_component(f"inlet_{cv}"))
             self.register_port(
-                f"outlet_{cv}",
-                self.unit.find_component(f"outlet_{cv}"),
-                {"pH": blk.pH},
+                f"outlet_{cv}", self.unit.find_component(f"outlet_{cv}"), outlet_vars
             )
 
-        self.splitter_to_diluate = Arc(
-            source=self.splitter.splitter.splitter_outlet_diluate,
-            destination=self.unit.inlet_diluate,
-        )
-        self.splitter_to_concentrate = Arc(
-            source=self.splitter.splitter.splitter_outlet_concentrate,
-            destination=self.unit.inlet_concentrate,
-        )
+        if self.config.add_splitter:
+            self.splitter_to_diluate = Arc(
+                source=self.splitter.splitter.splitter_outlet_diluate,
+                destination=self.unit.inlet_diluate,
+            )
+            self.splitter_to_concentrate = Arc(
+                source=self.splitter.splitter.splitter_outlet_concentrate,
+                destination=self.unit.inlet_concentrate,
+            )
 
         @self.unit.Expression(
             self.unit.membrane_set,
@@ -939,8 +963,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             == InterfaceConcentrationModel.ion_specific
         ):
             self._build_ion_specific_interface()
-        if self.config.membrane_charge_model == MembraneChargeModel.gouy_chapman:
-            self._build_surface_charge_model()
         if self.config.add_reaktoro_chemistry:
             self.build_scaling_constraints()
             self._build_interface_composition()
@@ -997,12 +1019,15 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         # membrane charge (magnitudes; the sign is applied in the model equations)
         if self.config.membrane_charge_model == MembraneChargeModel.donnan:
             self.fixed_charge_concentration.fix(4800)  # mol/m3 = 4.8 mol/L
-        elif self.config.membrane_charge_model == MembraneChargeModel.gouy_chapman:
-            self.surface_charge_density.fix(4.8)  # C/m2
 
         # membrane transport numbers and diffusivities for every ion; recomputed from
         # the actual inlet at initialization if estimate_membrane_transport_properties
         self.calculate_membrane_transport_numbers()
+        # neutral solutes (e.g. silica) are not carried by current; their membrane
+        # diffusivity is unknown for most membranes, so default to no transport
+        for (mem, j), dvar in self.unit.solute_diffusivity_membrane.items():
+            if j not in self.unit.ion_set and not dvar.fixed:
+                dvar.fix(0)
 
     def _inlet_conc_mg_per_L(self):
         """Inlet ion concentrations (mg/L) from the splitter mixed state, or None if not
@@ -1141,7 +1166,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         return self.unit.conc_mem_surf_mol_x[mem, side, t, x, j]
 
     # ------------------------------------------------------------------ #
-    # 2a. Donnan membrane phase (membrane_charge_model=MembraneChargeModel.donnan)
+    # 2. Donnan membrane phase (membrane_charge_model=MembraneChargeModel.donnan)
     # ------------------------------------------------------------------ #
     def _upwind_face(self, mem, j):
         """Face an ion migrates in from: diluate face for counter-ions, concentrate face for co-ions"""
@@ -1643,139 +1668,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                         )
 
     # ------------------------------------------------------------------ #
-    # 2. Gouy-Chapman / Grahame double layer on the concentrate-side surfaces
-    # ------------------------------------------------------------------ #
-    def _build_surface_charge_model(self):
-        unit = self.unit
-        props_pkg = unit.config.property_package
-        ions = props_pkg.ion_set
-        time = unit.flowsheet().time
-        mems = unit.membrane_set
-
-        self.surface_charge_density = Var(
-            mems,
-            initialize=4.8,
-            bounds=(0, None),
-            units=pyunits.coulomb / pyunits.m**2,
-            doc="Magnitude of the membrane fixed surface charge density (CEM negative, "
-            "AEM positive); fixed in set_fixed_operation",
-        )
-
-        def _y_bounds(b, mem, t, x):
-            return (-50, 0) if mem == "cem" else (0, 50)
-
-        self.surface_potential_dimensionless = Var(
-            mems,
-            time,
-            self.length_domain,
-            initialize=lambda b, mem, t, x: -1 if mem == "cem" else 1,
-            bounds=_y_bounds,
-            units=pyunits.dimensionless,
-            doc="Dimensionless surface (diffuse-layer) potential y0 = F*psi0/RT, concentrate side",
-        )
-
-        eps = props_pkg.dielectric_constant * Constants.vacuum_electric_permittivity
-
-        @self.Expression(mems, time, self.length_domain, ions)
-        def conc_edl_edge(b, mem, t, x, j):
-            """Electroneutral concentration at the outer edge of the double layer"""
-            return unit.conc_mem_surf_mol_x[mem, CONC_SIDE[mem], t, x, j]
-
-        @self.Constraint(mems, time, self.length_domain)
-        def eq_grahame(b, mem, t, x):
-            T = unit.concentrate.properties[t, x].temperature
-            return b.surface_charge_density[mem] ** 2 == 2 * eps * self._R * T * sum(
-                b.conc_edl_edge[mem, t, x, j]
-                * (exp(-self._z(j) * b.surface_potential_dimensionless[mem, t, x]) - 1)
-                for j in ions
-            )
-
-        @self.Expression(mems, time, self.length_domain, ions)
-        def conc_mem_surf_edl_mol_x(b, mem, t, x, j):
-            """Contact (surface) concentration inside the double layer (not electroneutral)"""
-            return b.conc_edl_edge[mem, t, x, j] * exp(
-                -self._z(j) * b.surface_potential_dimensionless[mem, t, x]
-            )
-
-        @self.Expression(mems, time, self.length_domain)
-        def surface_potential(b, mem, t, x):
-            T = unit.concentrate.properties[t, x].temperature
-            return pyunits.convert(
-                b.surface_potential_dimensionless[mem, t, x] * self._R * T / self._F,
-                to_units=pyunits.mV,
-            )
-
-        @self.Expression(mems, time, self.length_domain)
-        def surface_pH_shift(b, mem, t, x):
-            """pH_surface - pH_edge = y0 / ln(10)"""
-            return b.surface_potential_dimensionless[mem, t, x] / math.log(10)
-
-        @self.Expression(mems, time, self.length_domain)
-        def debye_length(b, mem, t, x):
-            T = unit.concentrate.properties[t, x].temperature
-            return pyunits.convert(
-                sqrt(
-                    eps
-                    * self._R
-                    * T
-                    / (
-                        self._F**2
-                        * sum(
-                            self._z(j) ** 2 * b.conc_edl_edge[mem, t, x, j]
-                            for j in ions
-                        )
-                    )
-                ),
-                to_units=pyunits.nm,
-            )
-
-        @self.Expression(mems, time, self.length_domain)
-        def edl_charge_imbalance_surface(b, mem, t, x):
-            """Net charge concentration at the surface, F*sum(z c_s); non-zero by design"""
-            return pyunits.convert(
-                self._F
-                * sum(
-                    self._z(j) * b.conc_mem_surf_edl_mol_x[mem, t, x, j] for j in ions
-                ),
-                to_units=pyunits.coulomb / pyunits.m**3,
-            )
-
-    def _initialize_surface_charge_model(self):
-        unit = self.unit
-        ions = unit.config.property_package.ion_set
-        eps = value(
-            unit.config.property_package.dielectric_constant
-            * Constants.vacuum_electric_permittivity
-        )
-        for mem in unit.membrane_set:
-            sigma = value(self.surface_charge_density[mem])
-            y_max = 0
-            for t in unit.flowsheet().time:
-                for x in self.length_domain:
-                    T = value(unit.concentrate.properties[t, x].temperature)
-                    ionic_strength = 0.5 * sum(
-                        value(self._z(j)) ** 2 * value(self.conc_edl_edge[mem, t, x, j])
-                        for j in ions
-                    )
-                    # symmetric 1:1 Grahame solution as the initial guess
-                    rt = value(self._R) * T
-                    guess = 2 * math.asinh(
-                        abs(sigma) / math.sqrt(8 * eps * rt * max(ionic_strength, 1e-6))
-                    )
-                    y = self.surface_potential_dimensionless[mem, t, x]
-                    y.set_value(-MEM_SIGN[mem] * min(guess, 45))
-                    calculate_variable_from_constraint(y, self.eq_grahame[mem, t, x])
-                    if abs(value(y)) > abs(y_max):
-                        y_max, psi_mv = value(y), value(y) * rt / value(self._F) * 1e3
-            if abs(y_max) > 4:
-                _log.warning(
-                    f"{mem.upper()} surface potential reaches {psi_mv:.0f} mV (|y0|={abs(y_max):.1f}) "
-                    f"for sigma={sigma} C/m^2; Boltzmann surface concentrations are then far outside "
-                    "the validity of Poisson-Boltzmann theory. Check the surface charge density "
-                    "(typical IEM surface charge is ~0.01-0.1 C/m^2)."
-                )
-
-    # ------------------------------------------------------------------ #
     # 3. Reaktoro scaling at concentrate-side surfaces (outlet node)
     # ------------------------------------------------------------------ #
     def build_scaling_constraints(self):
@@ -1812,7 +1704,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
     def _build_interface_composition(self):
         """Pseudo-flows (mol/s) describing interface composition for Reaktoro.
 
-        Ions use the electroneutral EDL-edge concentration times concentrate volumetric
+        Ions use the electroneutral interface concentration times concentrate volumetric
         flow; water and neutral solutes use the bulk concentrate flows, so molalities are
         c_int / c_bulk times the bulk molality.
         """
@@ -1867,12 +1759,116 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             opts.system_state_option("temperature", props.temperature)
             opts.system_state_option("pressure", props.pressure)
             opts.system_state_option("pH", self.splitter.splitter.pH)
+            if self.config.track_pE:
+                opts.system_state_option("pE", self.splitter.splitter.pE)
             opts.aqueous_phase_option("composition", composition)
             opts["outputs"] = outputs
             opts.update_with_user_options(self.config.reaktoro_options)
             iscale.set_scaling_factor(props.pressure, 1e-5)
             self.add_component(f"scaling_block_{mem}", ReaktoroBlock(**opts))
             self.scaling_blocks[mem] = self.find_component(f"scaling_block_{mem}")
+
+    def _scaling_composition(self, mem, x, interface=True):
+        """Pseudo-flows (mol/s) at node x in the form the scaling blocks take: the
+        concentrate-side interface composition of ``mem`` (interface=True) or the bulk
+        concentrate (interface=False)"""
+        unit = self.unit
+        pkg = unit.config.property_package
+        props = unit.concentrate.properties[self._t0, x]
+        q = value(
+            pyunits.convert(
+                props.flow_vol_phase["Liq"], to_units=pyunits.m**3 / pyunits.s
+            )
+        )
+        comp = {}
+        for j in pkg.component_list:
+            if interface and j in pkg.ion_set:
+                comp[j] = (
+                    value(unit.conc_mem_surf_mol_x[mem, CONC_SIDE[mem], self._t0, x, j])
+                    * q
+                )
+            else:
+                comp[j] = value(props.flow_mol_phase_comp["Liq", j])
+        return comp
+
+    def calculate_scaling_profile(self, nodes=None, include_bulk=True):
+        """Scaling tendency along the flow path, computed after a solve.
+
+        The optimization only tracks scaling at the outlet node. This evaluates the
+        same Reaktoro scaling blocks (same database, activity model, pH, pE,
+        temperature and pressure) one composition at a time, outside the
+        optimization, and then restores the outlet state. It does not change the
+        solution. Temperature and pressure are taken at the outlet (the stack is
+        isothermal; with a pressure drop the effect on saturation is negligible).
+
+        Evaluated compositions, per membrane:
+
+        * ``interface``: concentrate-side interface at every node in ``nodes``
+          (default: every node of the length domain).
+        * ``inlet_outlet_average``: the mean of the inlet and outlet interface
+          compositions, a single-point estimate of the stack.
+        * ``bulk`` (include_bulk): bulk concentrate at every node, i.e. without
+          concentration polarization (same for both membranes).
+
+        Returns:
+            dict with ``position`` (list of x), ``interface`` {(mem, scalant): list},
+            ``inlet_outlet_average`` {(mem, scalant): float}, ``bulk``
+            {scalant: list}, ``maximum`` {(mem, scalant): (value, x)} and
+            ``outlet`` {(mem, scalant): float}.
+        """
+        if not self.config.add_reaktoro_chemistry:
+            raise ConfigurationError(
+                "calculate_scaling_profile needs add_reaktoro_chemistry=True."
+            )
+        mems = list(self.unit.membrane_set)
+        nodes = list(self.length_domain) if nodes is None else list(nodes)
+        x0, xL = self.length_domain.first(), self._x_out
+        scalants = list(self.config.selected_scalants)
+        comp_vars = self.interface_flow_mol_phase_comp
+        saved = {k: v.value for k, v in comp_vars.items()}
+
+        def evaluate(mem, comp):
+            for j, v in comp.items():
+                comp_vars[mem, "Liq", j].set_value(max(v, 0), skip_validation=True)
+            self.scaling_blocks[mem].initialize()
+            return {s: value(self.scaling_tendency[mem, s]) for s in scalants}
+
+        profile = {
+            "position": nodes,
+            "interface": {},
+            "inlet_outlet_average": {},
+            "bulk": {},
+            "maximum": {},
+            "outlet": {},
+        }
+        try:
+            for mem in mems:
+                pts = [evaluate(mem, self._scaling_composition(mem, x)) for x in nodes]
+                c_in = self._scaling_composition(mem, x0)
+                c_out = self._scaling_composition(mem, xL)
+                avg = evaluate(mem, {j: 0.5 * (c_in[j] + c_out[j]) for j in c_in})
+                for s in scalants:
+                    vals = [p[s] for p in pts]
+                    profile["interface"][mem, s] = vals
+                    profile["inlet_outlet_average"][mem, s] = avg[s]
+                    k = max(range(len(vals)), key=vals.__getitem__)
+                    profile["maximum"][mem, s] = (vals[k], nodes[k])
+            if include_bulk:
+                pts = [
+                    evaluate(mems[0], self._scaling_composition(mems[0], x, False))
+                    for x in nodes
+                ]
+                for s in scalants:
+                    profile["bulk"][s] = [p[s] for p in pts]
+        finally:
+            for k, v in saved.items():
+                comp_vars[k].set_value(v, skip_validation=True)
+            for blk in self.scaling_blocks.values():
+                blk.initialize()
+        for mem in mems:
+            for s in scalants:
+                profile["outlet"][mem, s] = value(self.scaling_tendency[mem, s])
+        return profile
 
     def _initialize_interface_composition(self):
         unit = self.unit
@@ -1900,14 +1896,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             blk = self.unit.find_component(cv)
             iscale.set_scaling_factor(blk.pH, 1)
             iscale.constraint_scaling_transform(blk.eq_pH, 1)
+            if self.config.track_pE:
+                iscale.set_scaling_factor(blk.pE, 1)
+                iscale.constraint_scaling_transform(blk.eq_pE, 1)
         if self.find_component("interface_potential_dl") is not None:
             iscale.set_scaling_factor(self.interface_potential_dl, 1)
-        if self.config.membrane_charge_model == MembraneChargeModel.gouy_chapman:
-            iscale.set_scaling_factor(self.surface_potential_dimensionless, 1)
-            for (mem, t, x), con in self.eq_grahame.items():
-                iscale.constraint_scaling_transform(
-                    con, 1 / value(self.surface_charge_density[mem]) ** 2
-                )
         if self.config.add_reaktoro_chemistry:
             for (mem, s), var in self.scaling_tendency.items():
                 sf = 1 / self.config.selected_scalants[s]
@@ -1948,12 +1941,16 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         # splitter -> WaterTAP ED (with WaterTAP's uniform polarization)
         self.splitter.initialize()
         for cv in ["diluate", "concentrate"]:
-            self.unit.find_component(cv).pH.set_value(value(self.splitter.splitter.pH))
+            blk = self.unit.find_component(cv)
+            blk.pH.set_value(value(self.splitter.splitter.pH))
+            if self.config.track_pE:
+                blk.pE.set_value(value(self.splitter.splitter.pE))
         if self.config.estimate_membrane_transport_properties:
             self.calculate_membrane_transport_numbers()
         propagate_state(self.splitter_to_diluate)
         propagate_state(self.splitter_to_concentrate)
         self._scale_empirical_limiting_current()
+        self._warm_start_stack()
         self.unit.initialize()
         if (
             self.config.concentrate_dl_thickness
@@ -1975,10 +1972,44 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             # surface concentrations changed; update the membrane phase
             if self.config.membrane_charge_model == MembraneChargeModel.donnan:
                 self._initialize_membrane_phase()
-        if self.config.membrane_charge_model == MembraneChargeModel.gouy_chapman:
-            self._initialize_surface_charge_model()
         if include_reaktoro:
             self._initialize_reaktoro()
+
+    def _warm_start_stack(self):
+        """Start every node of both channels at its inlet state, with its property
+        block solved, before WaterTAP's stack initialization.
+
+        ``Electrodialysis1D.initialize`` sets every membrane-surface concentration from
+        ``concentrate.properties[...].conc_mol_phase_comp`` *before* it initializes
+        the channels, i.e. from the variable's default (500 mol/m3). For major ions
+        this is close enough; for trace ions (Ba2+ at ~1e-4 mol/m3) the start is
+        1e6-1e7 off in scaled terms and the stack solve does not converge.
+        """
+        unit = self.unit
+        x0 = self.length_domain.first()
+        for cv in ("diluate", "concentrate"):
+            block = getattr(unit, cv)
+            props = block.properties
+            for t in unit.flowsheet().time:
+                state = props[t, x0].define_state_vars()
+                for x in self.length_domain:
+                    if x == x0:
+                        continue
+                    for name, var in props[t, x].define_state_vars().items():
+                        for idx, vd in var.items():
+                            if not vd.fixed:
+                                vd.set_value(value(state[name][idx]))
+            # solve the property blocks so derived quantities (conc_mol_phase_comp,
+            # ...) are consistent with the state at every node
+            props.initialize(outlvl=idaeslog.WARNING)
+            # control-volume material flow terms (default 1 mol/s otherwise)
+            flow_terms = block.find_component("_flow_terms")
+            if flow_terms is not None:
+                for (t, x, p, j), var in flow_terms.items():
+                    var.set_value(
+                        value(props[t, x].get_material_flow_terms(p, j)),
+                        skip_validation=True,
+                    )
 
     def _initialize_reaktoro(self):
         if self.config.add_reaktoro_chemistry:
@@ -2132,6 +2163,10 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 "Concentrate (brine) pH": unit.concentrate.pH,
             },
         }
+        if self.config.track_pE:
+            state["ED operation"]["Feed pE"] = self.splitter.splitter.pE
+            state["ED operation"]["Diluate (product) pE"] = unit.diluate.pE
+            state["ED operation"]["Concentrate (brine) pE"] = unit.concentrate.pE
         for mem in unit.membrane_set:
             side = CONC_SIDE[mem]
             key = f"{mem.upper()} concentrate-side interface (outlet)"
@@ -2140,18 +2175,13 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 state[key][f"{j} bulk (mol/m3)"] = unit.concentrate.properties[
                     t0, xL
                 ].conc_mol_phase_comp["Liq", j]
-                state[key][f"{j} EDL edge (mol/m3)"] = unit.conc_mem_surf_mol_x[
+                state[key][f"{j} interface (mol/m3)"] = unit.conc_mem_surf_mol_x[
                     mem, side, t0, xL, j
                 ]
             if self.find_component("interface_potential_dl") is not None:
                 state[key]["Diffusion-layer potential (F*dpsi/RT)"] = (
                     self.interface_potential_dl[mem, side, t0, xL]
                 )
-            if self.config.membrane_charge_model == MembraneChargeModel.gouy_chapman:
-                state[key]["Surface charge density"] = self.surface_charge_density[mem]
-                state[key]["Surface potential"] = self.surface_potential[mem, t0, xL]
-                state[key]["Surface pH shift"] = self.surface_pH_shift[mem, t0, xL]
-                state[key]["Debye length"] = self.debye_length[mem, t0, xL]
             if self.config.add_reaktoro_chemistry:
                 for s in self.config.selected_scalants:
                     state[key][f"Scaling tendency {s}"] = self.scaling_tendency[mem, s]

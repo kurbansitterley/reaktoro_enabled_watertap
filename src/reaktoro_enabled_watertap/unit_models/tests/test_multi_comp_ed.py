@@ -9,72 +9,55 @@
 # information, respectively. These files are also available online at the URL
 # "https://https://github.com/watertap-org/reaktoro_enabled_watertap"
 #################################################################################
-import pprint
 import pytest
-from idaes.core.util.exceptions import ConfigurationError
 
-from reaktoro_enabled_watertap.unit_models.multi_comp_ed_unit import (
-    MultiCompEDUnit,
-    MembraneChargeModel,
-    MembraneTransportNumbers,
-    MembraneDiffusionBasis,
-    IonSpecificSurfaces,
-    ConcentrateDLThicknessMethod,
-    InterfaceConcentrationModel,
-    InterfaceChargeBalance,
-    ION_PROPERTIES,
-    CONC_SIDE,
-    DIL_SIDE,
-    MEM_SIGN,
+from pyomo.environ import (
+    ConcreteModel,
+    TransformationFactory,
+    assert_optimal_termination,
+    value,
 )
-from reaktoro_enabled_watertap.unit_models.tests.test_multi_comp_feed_product import (
-    build_case,
+from idaes.core import FlowsheetBlock
+from idaes.core.util.exceptions import ConfigurationError
+from idaes.core.util.model_statistics import degrees_of_freedom
+import idaes.core.util.scaling as iscale
+
+from watertap.core.solvers import get_solver
+from watertap.property_models.multicomp_aq_sol_prop_pack import (
+    ActivityCoefficientModel,
+    DensityCalculation,
+    MCASParameterBlock,
 )
+from watertap.unit_models.electrodialysis_1D import LimitingCurrentDensityMethod
 from reaktoro_pse.core.util_classes.cyipopt_solver import (
     get_cyipopt_watertap_solver,
 )
-from pyomo.environ import (
-    assert_optimal_termination,
-)
-from idaes.core.util.model_statistics import degrees_of_freedom
 
-import idaes.core.util.scaling as iscale
-from pyomo.environ import (
-    TransformationFactory,
-    value,
-    assert_optimal_termination,
-    units as pyunits,
+from reaktoro_enabled_watertap.unit_models.multi_comp_ed_unit import (
+    CONC_SIDE,
+    DIL_SIDE,
+    MEM_SIGN,
+    ConcentrateDLThicknessMethod,
+    InterfaceChargeBalance,
+    InterfaceConcentrationModel,
+    IonSpecificSurfaces,
+    MembraneChargeModel,
+    MembraneDiffusionBasis,
+    MembraneTransportNumbers,
+    MultiCompEDUnit,
 )
-from watertap.property_models.multicomp_aq_sol_prop_pack import (
-    MCASParameterBlock,
-    ActivityCoefficientModel,
-    DensityCalculation,
+from reaktoro_enabled_watertap.unit_models.multi_comp_feed_unit import MultiCompFeed
+from reaktoro_enabled_watertap.unit_models.multi_comp_product_unit import (
+    MultiCompProduct,
 )
-from watertap.costing import WaterTAPCosting
-from watertap.unit_models.electrodialysis_1D import LimitingCurrentDensityMethod
-import watertap.property_models.seawater_prop_pack as sea_water_props
-
-
 from reaktoro_enabled_watertap.water_sources.source_water_importer import (
     get_source_water_data,
 )
 
-########################################################
-# For build_case
-from reaktoro_enabled_watertap.unit_models.multi_comp_feed_unit import (
-    MultiCompFeed,
-)
-from reaktoro_enabled_watertap.unit_models.multi_comp_product_unit import (
-    MultiCompProduct,
-)
-from pyomo.environ import ConcreteModel, Var, Expression
-from idaes.core import FlowsheetBlock
-from watertap.core.solvers import get_solver
-
 wt_solver = get_solver()
 
 
-def build_case_ed(water="ed_test", reconcile_using_reaktoro=False):
+def build_case_ed(water="ed_test", reconcile_using_reaktoro=False, pE=None):
     mcas_props, feed_specs = get_source_water_data(f"{water}.yaml")
     m = ConcreteModel()
     m.fs = FlowsheetBlock()
@@ -85,6 +68,8 @@ def build_case_ed(water="ed_test", reconcile_using_reaktoro=False):
     # pprint.pprint(feed_specs)
 
     m.fs.properties = MCASParameterBlock(**mcas_props)
+    if pE is not None:
+        feed_specs["pE"] = pE
     m.fs.feed = MultiCompFeed(
         default_property_package=m.fs.properties,
         reconcile_using_reaktoro=reconcile_using_reaktoro,
@@ -102,10 +87,15 @@ def build_and_solve(**unit_kwargs):
         "ed_options_dict",
         {"limiting_current_density_method": LimitingCurrentDensityMethod.InitialValue},
     )
-    m = build_case_ed(reconcile_using_reaktoro=True)
+    track_pE = unit_kwargs.get("track_pE", False)
+    m = build_case_ed(reconcile_using_reaktoro=True, pE=4 if track_pE else None)
     m.fs.ed = MultiCompEDUnit(default_property_package=m.fs.properties, **unit_kwargs)
-    m.fs.product = MultiCompProduct(default_property_package=m.fs.properties)
-    m.fs.brine = MultiCompProduct(default_property_package=m.fs.properties)
+    m.fs.product = MultiCompProduct(
+        default_property_package=m.fs.properties, track_pE=track_pE
+    )
+    m.fs.brine = MultiCompProduct(
+        default_property_package=m.fs.properties, track_pE=track_pE
+    )
     m.fs.feed.outlet.connect_to(m.fs.ed.inlet)
     m.fs.ed.outlet_diluate.connect_to(m.fs.product.inlet)
     m.fs.ed.outlet_concentrate.connect_to(m.fs.brine.inlet)
@@ -143,12 +133,6 @@ def build_and_solve(**unit_kwargs):
             MembraneDiffusionBasis.membrane_coion,
         ),
         (
-            MembraneChargeModel.gouy_chapman,
-            IonSpecificSurfaces.concentrate,
-            MembraneTransportNumbers.fixed,
-            MembraneDiffusionBasis.solution,
-        ),
-        (
             MembraneChargeModel.none,
             IonSpecificSurfaces.concentrate,
             MembraneTransportNumbers.fixed,
@@ -173,9 +157,6 @@ def test_ed_config_defaults(charge_model, surfaces, t_numbers, basis):
     assert cfg.membrane_diffusion_basis == basis
     assert (m.fs.ed.find_component("fixed_charge_concentration") is not None) == (
         charge_model == MembraneChargeModel.donnan
-    )
-    assert (m.fs.ed.find_component("surface_charge_density") is not None) == (
-        charge_model == MembraneChargeModel.gouy_chapman
     )
     m.fs.ed.set_fixed_operation()
     for (mem, j), v in m.fs.ed.unit.ion_trans_number_membrane.items():
@@ -206,14 +187,14 @@ def test_ed_config_enum_names():
     m.fs.ed = MultiCompEDUnit(
         default_property_package=m.fs.properties,
         add_reaktoro_chemistry=False,
-        membrane_charge_model="gouy_chapman",
+        membrane_charge_model="none",
         ion_specific_surfaces="all",
         concentrate_dl_thickness="watertap",
         interface_concentration_model="uniform",
         interface_charge_balance="match_bulk",
     )
     cfg = m.fs.ed.config
-    assert cfg.membrane_charge_model is MembraneChargeModel.gouy_chapman
+    assert cfg.membrane_charge_model is MembraneChargeModel.none
     assert cfg.ion_specific_surfaces is IonSpecificSurfaces.all
     assert cfg.concentrate_dl_thickness is ConcentrateDLThicknessMethod.watertap
     assert cfg.interface_concentration_model is InterfaceConcentrationModel.uniform
@@ -221,15 +202,16 @@ def test_ed_config_enum_names():
     assert cfg.membrane_transport_numbers is MembraneTransportNumbers.fixed
     assert cfg.membrane_diffusion_basis is MembraneDiffusionBasis.solution
     # StrEnum members compare equal to plain strings
-    assert cfg.membrane_charge_model == "gouy_chapman"
+    assert cfg.membrane_charge_model == "none"
     assert cfg.ion_specific_surfaces == "all"
 
-    with pytest.raises(ValueError):
-        m.fs.ed_bad = MultiCompEDUnit(
-            default_property_package=m.fs.properties,
-            add_reaktoro_chemistry=False,
-            membrane_charge_model="teorell",
-        )
+    for bad in ("teorell", "gouy_chapman"):  # gouy_chapman was removed
+        with pytest.raises(ValueError):
+            m.fs.ed_bad = MultiCompEDUnit(
+                default_property_package=m.fs.properties,
+                add_reaktoro_chemistry=False,
+                membrane_charge_model=bad,
+            )
 
 
 @pytest.mark.core
@@ -238,7 +220,7 @@ def test_ed_config_enum_names():
     "options",
     [
         {
-            "membrane_charge_model": MembraneChargeModel.gouy_chapman,
+            "membrane_charge_model": MembraneChargeModel.none,
             "membrane_transport_numbers": MembraneTransportNumbers.donnan,
         },
         {
@@ -261,7 +243,7 @@ def test_ed_config_errors(options):
 @pytest.mark.core
 @pytest.mark.component
 def test_ed_interface_scaling():
-    m = build_and_solve(membrane_charge_model=MembraneChargeModel.gouy_chapman)
+    m = build_and_solve(membrane_charge_model=MembraneChargeModel.none)
     ed = m.fs.ed
     unit = ed.unit
     t, xL = 0, ed.length_domain.last()
@@ -277,22 +259,11 @@ def test_ed_interface_scaling():
 
     for mem in unit.membrane_set:
         side = CONC_SIDE[mem]
-        # interface (EDL edge) is electroneutral
+        # interface is electroneutral
         assert sum(
             z[j] * value(unit.conc_mem_surf_mol_x[mem, side, t, xL, j])
             for j in unit.ion_set
         ) == pytest.approx(0, abs=1e-8)
-        # fixed charge sign sets the sign of the surface potential
-        y0 = value(ed.surface_potential_dimensionless[mem, t, xL])
-        assert y0 < 0 if mem == "cem" else y0 > 0
-        # neutral-salt ion activity product is invariant across the double layer
-        iap_edge = value(unit.conc_mem_surf_mol_x[mem, side, t, xL, "Ca_2+"]) * value(
-            unit.conc_mem_surf_mol_x[mem, side, t, xL, "SO4_2-"]
-        )
-        iap_surf = value(ed.conc_mem_surf_edl_mol_x[mem, t, xL, "Ca_2+"]) * value(
-            ed.conc_mem_surf_edl_mol_x[mem, t, xL, "SO4_2-"]
-        )
-        assert iap_surf == pytest.approx(iap_edge, rel=1e-6)
 
     # concentrate-side film thickness follows the channel hydrodynamics (k_m ~ v**0.5),
     # not the concentrate/diluate concentration ratio
@@ -331,6 +302,31 @@ def test_ed_interface_scaling():
     assert value(ed.scaling_tendency["aem", "Gypsum"]) == pytest.approx(
         0.3015, rel=1e-2
     )
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_ed_track_pE():
+    m = build_and_solve(track_pE=True)
+    ed = m.fs.ed
+    sp = ed.splitter.splitter
+    assert value(m.fs.feed.feed.pE) == pytest.approx(4, abs=1e-8)
+    assert value(sp.pE) == pytest.approx(4, abs=1e-8)
+    # no redox chemistry in the stack: both outlets carry the feed pE (and pH)
+    for cv, prod in [("diluate", m.fs.product), ("concentrate", m.fs.brine)]:
+        assert value(ed.unit.find_component(cv).pE) == pytest.approx(4, abs=1e-8)
+        assert value(prod.product.pE) == pytest.approx(4, abs=1e-8)
+        assert value(prod.product.pH) == pytest.approx(7.2, abs=1e-6)
+    # the scaling blocks take pE as an input; calcite and gypsum are not redox
+    # sensitive at pE 4, so the results match test_ed_donnan_scaling
+    assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
+        0.3678, rel=1e-2
+    )
+    assert value(ed.scaling_tendency["cem", "Gypsum"]) == pytest.approx(
+        0.2872, rel=1e-2
+    )
+    state = ed.get_model_state_dict()["ED operation"]
+    assert value(state["Concentrate (brine) pE"]) == pytest.approx(4, abs=1e-8)
 
 
 @pytest.mark.core
@@ -404,6 +400,18 @@ def test_ed_donnan_scaling():
     max_flux = i_avg / 96485.33212 * 3600  # eq/(m2 h)
     assert 0.5 * max_flux < value(ed.salt_removal_flux) < max_flux
     assert value(ed.product_salinity) == pytest.approx(5.9557, rel=1e-3)
+
+    # post-solve scaling profile: the outlet node reproduces the in-model value, the
+    # model state is restored, and polarization raises the surface above the bulk
+    outlet = {k: value(v) for k, v in ed.scaling_tendency.items()}
+    prof = ed.calculate_scaling_profile()
+    assert prof["position"] == list(ed.length_domain)
+    for (mem, s), vals in prof["interface"].items():
+        assert vals[-1] == pytest.approx(outlet[mem, s], rel=1e-6)
+        assert prof["outlet"][mem, s] == pytest.approx(outlet[mem, s], rel=1e-9)
+        assert prof["maximum"][mem, s][0] == pytest.approx(max(vals))
+        assert min(vals) <= prof["inlet_outlet_average"][mem, s] <= max(vals)
+        assert vals[0] > prof["bulk"][s][0]
     assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
         0.3678, rel=1e-2
     )

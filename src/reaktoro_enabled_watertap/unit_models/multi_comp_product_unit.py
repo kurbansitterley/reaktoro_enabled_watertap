@@ -87,6 +87,8 @@ class MultiCompProductData(WaterTapFlowsheetBlockData):
                     0
                 ].conc_mass_phase_comp[phase, ion]
         model_state["Composition"]["pH"] = self.product.pH
+        if self.config.track_pE:
+            model_state["Composition"]["pE"] = self.product.pE
         model_state["Physical state"]["Temperature"] = self.product.properties[
             0
         ].temperature

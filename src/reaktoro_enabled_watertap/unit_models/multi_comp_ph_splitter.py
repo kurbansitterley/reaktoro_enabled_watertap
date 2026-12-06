@@ -131,6 +131,8 @@ class SplitterPhUnitData(WaterTapFlowsheetBlockData):
 
     def scale_before_initialization(self, **kwargs):
         iscale.set_scaling_factor(self.splitter.pH, 1)
+        if self.config.track_pE:
+            iscale.set_scaling_factor(self.splitter.pE, 1)
 
     def set_fixed_operation(self):
         """fixes operation point for pump unit model

@@ -335,7 +335,6 @@ def _selectivity_dict(value):
 
 _selectivity_dict.domain_name = lambda: "None or dict {mem: {ion: K}}"
 
-
 # Ion and membrane data. Sources, table/page locations and derivations for every value
 # are in the parameter-source table (kurby/docs/ion_properties_sources.xlsx). Tags:
 #   CRC  CRC Handbook of Chemistry and Physics, "Ionic Conductivity and Diffusion at
@@ -641,7 +640,14 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             default=True,
             description="Whether to include a splitter in the model build",
             doc="""
-            If True, a splitter will be included in the model build
+            If True (default), a pH-tracking splitter divides a single ``inlet`` stream
+            between the diluate and concentrate channels, which then have the same
+            composition. If False, there is no splitter and no ``inlet`` port: the
+            channels are fed independently through ``inlet_diluate`` and
+            ``inlet_concentrate``, each with its own pH (``inlet_pH[channel]``, and
+            ``inlet_pE`` with track_pE), e.g. for batch recirculation from separate
+            diluate and concentrate tanks or a recirculated concentrate loop. The inlet
+            states must then be fixed or propagated before initialization.
             """,
         ),
     )
@@ -812,58 +818,33 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             """,
         ),
     )
-
-    def _resolve_config(self):
-        """Fill in the options whose default depends on membrane_charge_model"""
-        cfg = self.config
-        donnan = cfg.membrane_charge_model == MembraneChargeModel.donnan
-        if cfg.ion_specific_surfaces is None:
-            cfg.ion_specific_surfaces = (
-                IonSpecificSurfaces.all if donnan else IonSpecificSurfaces.concentrate
-            )
-        if cfg.membrane_transport_numbers is None:
-            cfg.membrane_transport_numbers = (
-                MembraneTransportNumbers.donnan
-                if donnan
-                else MembraneTransportNumbers.fixed
-            )
-        if cfg.membrane_diffusion_basis is None:
-            cfg.membrane_diffusion_basis = (
-                MembraneDiffusionBasis.membrane_coion
-                if donnan
-                else MembraneDiffusionBasis.solution
-            )
-        if not donnan and (
-            cfg.membrane_transport_numbers == MembraneTransportNumbers.donnan
-            or cfg.membrane_diffusion_basis != MembraneDiffusionBasis.solution
-        ):
-            raise ConfigurationError(
-                "MembraneTransportNumbers.donnan and membrane-phase diffusion "
-                "(MembraneDiffusionBasis.membrane/membrane_coion) require "
-                "MembraneChargeModel.donnan."
-            )
-        if (
-            donnan
-            and not cfg.electroneutral_membrane_diffusion
-            and (
-                cfg.membrane_transport_numbers == MembraneTransportNumbers.donnan
-                or cfg.membrane_diffusion_basis != MembraneDiffusionBasis.solution
-            )
-        ):
-            raise ConfigurationError(
-                "Donnan transport numbers / membrane-phase diffusion enter through the "
-                "zero-current mass-transfer constraints; set "
-                "electroneutral_membrane_diffusion=True."
-            )
-
-        sel = cfg.membrane_selectivity or {}
-        unknown = sorted(
-            {j for (_, j) in sel} - set(cfg.default_property_package.ion_set)
-        )
-        if unknown:
-            raise ConfigurationError(
-                f"membrane_selectivity: {unknown} not in the property package ion set"
-            )
+    CONFIG.declare(
+        "ref_cation",
+        ConfigValue(
+            default="Na_+",
+            domain=str,
+            description="Reference counter-ion of the CEM for the fixed transport numbers",
+            doc="""
+            Cation that the CEM selectivities (ION_PROPERTIES selectivity_ref times
+            membrane_selectivity) are taken relative to in
+            calculate_membrane_transport_numbers. If the feed has none of it, the most
+            abundant cation (by charge equivalents) is used instead.
+            """,
+        ),
+    )
+    CONFIG.declare(
+        "ref_anion",
+        ConfigValue(
+            default="Cl_-",
+            domain=str,
+            description="Reference counter-ion of the AEM for the fixed transport numbers",
+            doc="""
+            Anion that the AEM selectivities are taken relative to in
+            calculate_membrane_transport_numbers. If the feed has none of it, the most
+            abundant anion (by charge equivalents) is used instead.
+            """,
+        ),
+    )
 
     def build(self):
         super().build()
@@ -892,51 +873,34 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             )
 
         else:
-            # TODO: add log statement about two inlet ports
-            pass
+            # two independent inlets (inlet_diluate, inlet_concentrate), each with
+            # its own pH (and pE); see the add_splitter option
+            self.inlet_pH = Var(
+                ["diluate", "concentrate"],
+                initialize=7,
+                units=pyunits.dimensionless,
+                bounds=(0, 14),
+                doc="pH of the diluate and concentrate channel inlets",
+            )
+            if self.config.track_pE:
+                self.inlet_pE = Var(
+                    ["diluate", "concentrate"],
+                    initialize=0,
+                    units=pyunits.dimensionless,
+                    bounds=(None, None),
+                    doc="pE of the diluate and concentrate channel inlets",
+                )
 
         self.unit = Electrodialysis1D(**self.get_ed_config())
         if (
             self.unit.config.limiting_current_density_method
             == LimitingCurrentDensityMethod.Empirical
         ):
-            self._build_empirical_limiting_current()
+            self.build_empirical_limiting_current()
 
         add_object_reference(self, "length_domain", self.unit.diluate.length_domain)
 
-        self.product_salinity = Var(
-            initialize=1,
-            bounds=(0, 1000),
-            units=pyunits.g / pyunits.liter,
-            doc="Salinity of the product stream",
-        )
-
-        self.disposal_salinity = Var(
-            initialize=1,
-            bounds=(0, 1e6),
-            units=pyunits.g / pyunits.liter,
-            doc="Salinity of the disposal stream",
-        )
-
-        @self.Constraint()
-        def eq_product_salinity(b):
-            return b.product_salinity == sum(
-                b.unit.diluate.properties[
-                    0, b.length_domain.last()
-                ].conc_mass_phase_comp["Liq", j]
-                for j in b.unit.ion_set | b.unit.solute_set
-            )
-
-        @self.Constraint()
-        def eq_disposal_salinity(b):
-            return b.disposal_salinity == sum(
-                b.unit.concentrate.properties[
-                    0, b.length_domain.last()
-                ].conc_mass_phase_comp["Liq", j]
-                for j in b.unit.ion_set | b.unit.solute_set
-            )
-
-        self._build_productivity_metrics()
+        self.build_performance_metrics()
 
         for cv in ["diluate", "concentrate"]:
             blk = self.unit.find_component(cv)
@@ -949,7 +913,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 doc=f"pH of the {cv} outlet stream",
             )
             # no speciation in the stack: both outlets keep the feed pH
-            blk.eq_pH = Constraint(expr=blk.pH == self.splitter.splitter.pH)
+            blk.eq_pH = Constraint(expr=blk.pH == self._inlet_pH(cv))
 
             outlet_vars = {"pH": blk.pH}
             if self.config.track_pE:
@@ -959,12 +923,18 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                     bounds=(None, None),
                     doc=f"pE of the {cv} outlet stream",
                 )
-                blk.eq_pE = Constraint(expr=blk.pE == self.splitter.splitter.pE)
+                blk.eq_pE = Constraint(expr=blk.pE == self._inlet_pE(cv))
                 outlet_vars["pE"] = blk.pE
 
-            # the channel inlets are fed internally by the splitter; the outlets carry
-            # pH (and pE) so that downstream units (e.g. MultiCompProduct) receive it
-            self.register_port(f"inlet_{cv}", self.unit.find_component(f"inlet_{cv}"))
+            # with the splitter the channel inlets are fed internally
+            inlet_vars = None
+            if not self.config.add_splitter:
+                inlet_vars = {"pH": self.inlet_pH[cv]}
+                if self.config.track_pE:
+                    inlet_vars["pE"] = self.inlet_pE[cv]
+            self.register_port(
+                f"inlet_{cv}", self.unit.find_component(f"inlet_{cv}"), inlet_vars
+            )
             self.register_port(
                 f"outlet_{cv}", self.unit.find_component(f"outlet_{cv}"), outlet_vars
             )
@@ -977,77 +947,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             self.splitter_to_concentrate = Arc(
                 source=self.splitter.splitter.splitter_outlet_concentrate,
                 destination=self.unit.inlet_concentrate,
-            )
-
-        @self.unit.Expression(
-            self.unit.membrane_set,
-            self.unit.electrode_side_set,
-            self.unit.flowsheet().time,
-            self.length_domain,
-            self.unit.config.property_package.ion_set,
-        )
-        def conc_mem_surf_mass_x(blk, mem, side, t, x, j):
-            return pyunits.convert(
-                blk.conc_mem_surf_mol_x[mem, side, t, x, j]
-                * blk.config.property_package.mw_comp[j],
-                to_units=pyunits.gram / pyunits.liter,
-            )
-
-        @self.unit.Expression(
-            self.length_domain, self.unit.config.property_package.ion_set
-        )
-        def mass_transfer_migration_term(b, x, j):
-            return (
-                -b.cell_width
-                * (
-                    b.ion_trans_number_membrane["cem", j]
-                    - b.ion_trans_number_membrane["aem", j]
-                )
-                * (
-                    b.current_utilization * b.current_density_x[0, x]
-                )  # assuming time t = 0 for steady-state
-                / (
-                    b.config.property_package.charge_comp[j]
-                    * Constants.faraday_constant
-                )
-            )
-
-        @self.unit.Expression(
-            self.length_domain, self.unit.config.property_package.ion_set
-        )
-        def mass_transfer_diffusion_term(b, x, j):
-            return b.cell_width * (
-                (b.solute_diffusivity_membrane["cem", j] / b.membrane_thickness["cem"])
-                * (
-                    b.conc_mem_surf_mol_x["cem", "cathode_left", 0, x, j]
-                    - b.conc_mem_surf_mol_x["cem", "anode_right", 0, x, j]
-                )
-                + (
-                    b.solute_diffusivity_membrane["aem", j]
-                    / b.membrane_thickness["aem"]
-                )
-                * (
-                    b.conc_mem_surf_mol_x["aem", "anode_right", 0, x, j]
-                    - b.conc_mem_surf_mol_x["aem", "cathode_left", 0, x, j]
-                )
-            )
-
-        @self.unit.Expression(
-            self.length_domain, self.unit.config.property_package.ion_set
-        )
-        def mass_transfer_net(b, x, j):
-            """
-            Evaluates the net mass transfer rate of species j.
-            If the value is NEGATIVE, it indicates that back-diffusion
-            is overpowering migration, or there is a sign-convention inversion.
-            """
-
-            # Return the raw sum (or True/False condition)
-            # Negative = Desalinating (Solute leaving diluate)
-            # Positive = Re-salinating (Solute entering diluate due to back-diffusion leak)
-            return (
-                b.mass_transfer_migration_term[x, j]
-                + b.mass_transfer_diffusion_term[x, j]
             )
 
         # ---- interface electroneutrality, surface charge, and scaling ----
@@ -1065,26 +964,31 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         # the membrane phase must be built before the expressions below, which use
         # _membrane_trans_number / _membrane_diffusion_conc
         if self.config.membrane_charge_model == MembraneChargeModel.donnan:
-            self._build_membrane_phase()
+            self.build_membrane_phase()
         if (
             self.config.concentrate_dl_thickness
             == ConcentrateDLThicknessMethod.hydrodynamic
         ):
-            self._build_concentrate_dl_thickness()
+            self.build_concentrate_dl_thickness()
         if self.config.electroneutral_membrane_diffusion:
-            self._build_electroneutral_mass_transfer()
+            self.build_electroneutral_mass_transfer()
         if (
             self.config.interface_concentration_model
             == InterfaceConcentrationModel.ion_specific
         ):
-            self._build_ion_specific_interface()
+            self.build_ion_specific_interface()
         if self.config.add_reaktoro_chemistry:
             self.build_scaling_constraints()
-            self._build_interface_composition()
+            self.build_interface_composition()
             self.add_reaktoro_chemistry()
 
+        # reporting expressions; they use the membrane phase and back-diffusion above
+        self.build_mass_transfer_diagnostics()
+
     def get_ed_config(self):
-        """Defines ED defaults and overrides them with user config options if provided"""
+        """
+        Get ED config and override with user config options if provided
+        """
         ed_dict = dict(
             property_package=self.config.default_property_package,
             has_Nernst_diffusion_layer=True,
@@ -1101,14 +1005,17 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         return ed_dict
 
     def set_fixed_operation(self):
-        """Fix the base stack design (WaterTAP electrodialysis_1stack example), the
-        membrane charge, and membrane transport properties for every ion."""
-        self.splitter.splitter.split_fraction[0, "splitter_outlet_diluate"].fix(0.5)
+        """
+        Fix the base stack design (WaterTAP electrodialysis_1stack example), the
+        membrane charge, and membrane transport properties for every ion.
+        """
+        if self.config.add_splitter:
+            self.splitter.splitter.split_fraction[0, "splitter_outlet_diluate"].fix(0.5)
 
         # stack design and operation
         self.unit.voltage_applied.fix(5)
         if self.unit.find_component("limiting_current_coeff") is not None:
-            # empirical limiting current, i_lim = a * v**b * sum(z c) (WaterTAP values)
+            # empirical limiting current, i_lim = a * v**b * sum(z c) (WaterTAP base ED1D values)
             self.unit.limiting_current_coeff.fix(25)
             self.unit.limiting_current_velocity_exponent.fix(0.5)
         self.unit.membrane_areal_resistance_coef["cem"].fix(0)
@@ -1132,6 +1039,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         self.unit.membrane_thickness["cem"].fix(1.3e-4)
 
         # membrane charge (magnitudes; the sign is applied in the model equations)
+        # 4.8 mol/L ~ Ralex AMH-PES, X = 4.75 M (per volume of membrane water), from
+        # Mubita et al., Sep. Purif. Technol. 292 (2022) 120944, Table 1; the same table
+        # gives 4.52-8.70 M for other commercial membranes (Neosepta CMX 8.70, AMX 7.56)
         if self.config.membrane_charge_model == MembraneChargeModel.donnan:
             self.fixed_charge_concentration.fix(4800)  # mol/m3 = 4.8 mol/L
 
@@ -1144,10 +1054,16 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             if j not in self.unit.ion_set and not dvar.fixed:
                 dvar.fix(0)
 
-    def _inlet_conc_mg_per_L(self):
-        """Inlet ion concentrations (mg/L) from the splitter mixed state, or None if not
-        available yet (e.g. before the inlet has been propagated)."""
-        state = self.splitter.splitter.mixed_state[0]
+    def get_inlet_conc_ppm(self):
+        """
+        Get inlet ion concentrations (mg/L) from the splitter mixed state (or, without a
+        splitter, the diluate inlet), or None if not available yet (e.g. before the
+        inlet has been propagated).
+        """
+        if self.config.add_splitter:
+            state = self.splitter.splitter.mixed_state[0]
+        else:
+            state = self.unit.diluate.properties[0, self.length_domain.first()]
         conc = {}
         for j in self.unit.ion_set:
             v = state.conc_mass_phase_comp["Liq", j].value
@@ -1160,13 +1076,13 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             )
         return conc
 
-    def calculate_membrane_transport_numbers(
-        self, concentrations=None, units="mg/L", ref_cation="Na_+", ref_anion="Cl_-"
-    ):
-        """Compute and fix membrane transport numbers and membrane-phase diffusivities.
+    def calculate_membrane_transport_numbers(self, concentrations=None):
+        """
+        Compute and fix membrane transport numbers and membrane-phase diffusivities.
 
-        Transport numbers follow from selectivity coefficients relative to a reference
-        counter-ion (``ION_PROPERTIES[ion]["selectivity_ref"]``): for the CEM
+        Transport numbers follow from selectivity coefficients
+        (``ION_PROPERTIES[ion]["selectivity_ref"]``) relative to a reference counter-ion,
+        set by the ``ref_cation`` and ``ref_anion`` config options: for the CEM
 
             t_ref = 1 / (1 + sum_j K_j z_j c_j / (z_ref c_ref)),   t_j = t_ref K_j z_j c_j / (z_ref c_ref)
 
@@ -1179,10 +1095,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         for every ion and sets their scaling factors.
 
         Args:
-            concentrations: dict {ion: concentration}; default is the inlet composition
-                (or 1 mg/L of each ion if the inlet has no values yet).
-            units: 'mg/L' or 'mol/m3'.
-            ref_cation, ref_anion: reference counter-ions for the selectivity coefficients.
+            concentrations: dict {ion: concentration in mg/L}; default is the inlet
+                composition (or 1 mg/L of each ion if the inlet has no values yet).
 
         Returns:
             dict with 'cem' and 'aem' transport numbers and 'D_m_si' diffusivities (m2/s).
@@ -1197,19 +1111,12 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 "fix ion_trans_number_membrane / solute_diffusivity_membrane yourself."
             )
         if concentrations is None:
-            concentrations = self._inlet_conc_mg_per_L() or {j: 1.0 for j in ions}
-            units = "mg/L"
-        if units.lower() == "mg/l":
-            conc = {
-                j: concentrations[j] / ION_PROPERTIES[j]["molar_mass"] for j in ions
-            }
-        elif units.lower() in ("mol/m3", "mol/m^3"):
-            conc = {j: concentrations[j] for j in ions}
-        else:
-            raise ValueError("Unsupported units. Please use 'mg/L' or 'mol/m3'.")
+            concentrations = self.get_inlet_conc_ppm() or {j: 1.0 for j in ions}
+        conc = {j: concentrations[j] / ION_PROPERTIES[j]["molar_mass"] for j in ions}
 
         result = {"D_m_si": {}}
-        for mem, ref, sign in [("cem", ref_cation, 1), ("aem", ref_anion, -1)]:
+        refs = [("cem", self.config.ref_cation, 1), ("aem", self.config.ref_anion, -1)]
+        for mem, ref, sign in refs:
             counter = [j for j in ions if ION_PROPERTIES[j]["charge"] * sign > 0]
             if ref not in counter or conc[ref] <= 0:
                 # e.g. a Li/Mg brine without Na+: use the most abundant counter-ion
@@ -1263,9 +1170,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         return result
 
     def selectivity_coefficient(self, mem, j):
-        """Specific selectivity coefficient K_j of ion j in membrane mem: the value of
+        """
+        Specific selectivity coefficient K_j of ion j in membrane mem: the value of
         membrane_selectivity_coefficient (Donnan) or of the membrane_selectivity
-        option, 1 if not given."""
+        option, 1 if not given.
+        """
         if self.find_component("membrane_selectivity_coefficient") is not None:
             return value(self.membrane_selectivity_coefficient[mem, j])
         return (self.config.membrane_selectivity or {}).get((mem, j), 1.0)
@@ -1273,7 +1182,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
     def fit_membrane_selectivity(
         self, mem, ion, ref_ion, P, conc_mol_m3, fix=True, update_transport=True
     ):
-        """Set K of ``ion`` in membrane ``mem`` so the model reproduces a measured
+        """
+        Set K of ``ion`` in membrane ``mem`` so the model reproduces a measured
         permselectivity ``P`` = (J_ion/c_ion)/(J_ref/c_ref) against ``ref_ion``.
 
         The fit is for the Donnan membrane phase in equilibrium with the reference
@@ -1352,9 +1262,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         return k
 
     def membrane_permselectivity(self, mem, ion, ref_ion, conc_mol_m3):
-        """Permselectivity (J_ion/c_ion)/(J_ref/c_ref) the Donnan membrane phase gives
+        """
+        Permselectivity (J_ion/c_ion)/(J_ref/c_ref) the Donnan membrane phase gives
         in equilibrium with ``conc_mol_m3`` (no polarization); the inverse of
-        fit_membrane_selectivity."""
+        fit_membrane_selectivity.
+        """
         X = value(self.fixed_charge_concentration[mem])
         z = {j: value(self._z(j)) for j in conc_mol_m3}
         K = {j: self.selectivity_coefficient(mem, j) for j in conc_mol_m3}
@@ -1384,50 +1296,10 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             zB * D[ref_ion] * K[ref_ion] * math.exp(-zB * y)
         )
 
-    # ------------------------------------------------------------------ #
-    # helpers
-    # ------------------------------------------------------------------ #
-    def _z(self, j):
-        return self.unit.config.property_package.charge_comp[j]
-
-    def _bulk_props(self, mem, side, t, x):
-        """State block of the channel adjacent to a membrane surface"""
-        if side == CONC_SIDE[mem]:
-            return self.unit.concentrate.properties[t, x]
-        return self.unit.diluate.properties[t, x]
-
-    def _is_counter_ion(self, mem, j):
-        return math.copysign(1, value(self._z(j))) == MEM_SIGN[mem]
-
-    def _membrane_trans_number(self, mem, t, x, j):
-        """Transport number of ion j in membrane mem used in the mass-transfer and film terms"""
-        if self.config.membrane_transport_numbers == MembraneTransportNumbers.donnan:
-            return self.membrane_trans_number_x[mem, t, x, j]
-        return self.unit.ion_trans_number_membrane[mem, j]
-
-    def _membrane_diffusion_conc(self, mem, side, t, x, j):
-        """Concentration at a membrane face that drives Fickian diffusion through the membrane"""
-        basis = self.config.membrane_diffusion_basis
-        if basis == MembraneDiffusionBasis.membrane_coion and self._is_counter_ion(
-            mem, j
-        ):
-            return 0
-        if basis in (
-            MembraneDiffusionBasis.membrane,
-            MembraneDiffusionBasis.membrane_coion,
-        ):
-            return self.conc_membrane_mol[mem, side, t, x, j]
-        return self.unit.conc_mem_surf_mol_x[mem, side, t, x, j]
-
-    # ------------------------------------------------------------------ #
-    # 2. Donnan membrane phase (membrane_charge_model=MembraneChargeModel.donnan)
-    # ------------------------------------------------------------------ #
-    def _upwind_face(self, mem, j):
-        """Face an ion migrates in from: diluate face for counter-ions, concentrate face for co-ions"""
-        return DIL_SIDE[mem] if self._is_counter_ion(mem, j) else CONC_SIDE[mem]
-
-    def _build_membrane_phase(self):
-        """Donnan membrane phase at the four membrane faces"""
+    def build_membrane_phase(self):
+        """
+        Donnan membrane phase at the four membrane faces
+        """
         unit = self.unit
         ions = unit.config.property_package.ion_set
         time = unit.flowsheet().time
@@ -1438,6 +1310,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             initialize=[(m, s) for m in mems for s in unit.electrode_side_set],
             ordered=True,
         )
+        # default 4.8 mol/L: see the reference in set_fixed_operation (Mubita et al. 2022)
         self.fixed_charge_concentration = Var(
             mems,
             initialize=4800,
@@ -1550,7 +1423,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                     == b.membrane_conduction_term[mem, t, x, j]
                 )
 
-    def _initialize_membrane_phase(self):
+    def initialize_membrane_phase(self):
         unit = self.unit
         ions = unit.config.property_package.ion_set
         for mem, side in self.membrane_face_set:
@@ -1593,7 +1466,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 iscale.set_scaling_factor(tvar, 1 / max(value(tvar), 1e-2))
 
     def check_bulk_charge_balance(self, tol=0.01):
-        """Warn if the inlet composition is not electroneutral (relative to total equivalents)"""
+        """
+        Warn if the inlet composition is not electroneutral (relative to total equivalents)
+        """
         unit = self.unit
         props = unit.diluate.properties[self._t0, self.length_domain.first()]
         ions = unit.config.property_package.ion_set
@@ -1613,11 +1488,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             )
         return imbalance
 
-    # ------------------------------------------------------------------ #
-    # 0. zero-current membrane back-diffusion
-    # ------------------------------------------------------------------ #
-    def _build_empirical_limiting_current(self):
-        """Replace WaterTAP's Empirical limiting-current equation, whose coefficients are
+    def build_empirical_limiting_current(self):
+        """
+        Replace WaterTAP's Empirical limiting-current equation, whose coefficients are
         immutable Params, with one using fixed (adjustable) variables:
 
             i_lim(x) = a * (v_dil(x) / (1 m/s))**b * sum_cations z_j c_j(x)
@@ -1655,18 +1528,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
 
         unit.eq_current_dens_lim_x.deactivate()
 
-    def _scale_empirical_limiting_current(self):
-        unit = self.unit
-        con = unit.find_component("eq_current_dens_lim_x_adjustable")
-        if con is None:
-            return
-        iscale.set_scaling_factor(unit.limiting_current_coeff, 1 / 25)
-        iscale.set_scaling_factor(unit.limiting_current_velocity_exponent, 1)
-        for (t, x), c in con.items():
-            sf = iscale.get_scaling_factor(unit.current_dens_lim_x[t, x])
-            iscale.constraint_scaling_transform(c, sf if sf is not None else 1e-2)
-
-    def _build_concentrate_dl_thickness(self):
+    def build_concentrate_dl_thickness(self):
         unit = self.unit
         time = unit.flowsheet().time
 
@@ -1707,7 +1569,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             unit.eq_dl_thickness[mem, CONC_SIDE[mem], t, x].activate()
             con.deactivate()
 
-    def _build_electroneutral_mass_transfer(self):
+    def build_electroneutral_mass_transfer(self):
         unit = self.unit
         pkg = unit.config.property_package
         ions = pkg.ion_set
@@ -1765,7 +1627,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         self.eq_mass_transfer_term_diluate_electroneutral.deactivate()
 
     def activate_electroneutral_mass_transfer(self):
-        """Swap WaterTAP's ion mass-transfer constraints for the zero-current version"""
+        """
+        Swap WaterTAP's ion mass-transfer constraints for the zero-current version
+        """
         unit = self.unit
         for (t, x, j), con in self.eq_mass_transfer_term_diluate_electroneutral.items():
             wt_con = unit.eq_mass_transfer_term_diluate[t, x, "Liq", j]
@@ -1781,10 +1645,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             unit.eq_mass_transfer_term_diluate[t, x, "Liq", j].activate()
             con.deactivate()
 
-    # ------------------------------------------------------------------ #
-    # 1. ion-specific polarization with electroneutrality
-    # ------------------------------------------------------------------ #
-    def _build_ion_specific_interface(self):
+    def build_ion_specific_interface(self):
         unit = self.unit
         ions = unit.config.property_package.ion_set
         time = unit.flowsheet().time
@@ -1807,8 +1668,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             initialize=1.0,
             mutable=True,
             units=pyunits.dimensionless,
-            doc="Homotopy factor on the diluate-side film depletion term (1 = full model); "
-            "used during initialization",
+            doc="Homotopy factor on the diluate-side film depletion term (1 = full model)",
         )
 
         @self.Expression(self.interface_surface_set, time, self.length_domain, ions)
@@ -1890,7 +1750,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                             mem, side, t, x, j
                         ].deactivate()
 
-    def _initialize_ion_specific_interface(self):
+    def initialize_ion_specific_interface(self):
         unit = self.unit
         ions = unit.config.property_package.ion_set
         for mem, side in self.interface_surface_set:
@@ -1935,9 +1795,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                             csf,
                         )
 
-    # ------------------------------------------------------------------ #
-    # 3. Reaktoro scaling at concentrate-side surfaces (outlet node)
-    # ------------------------------------------------------------------ #
     def build_scaling_constraints(self):
         """Builds scaling tendency variables/limits for each membrane"""
         scalants = list(self.config.selected_scalants.keys())
@@ -1969,8 +1826,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             self.eq_max_scaling_tendency.deactivate()
             self.maximum_scaling_tendency.fix()
 
-    def _build_interface_composition(self):
-        """Pseudo-flows (mol/s) describing interface composition for Reaktoro.
+    def build_interface_composition(self):
+        """
+        Pseudo-flows (mol/s) describing interface composition for Reaktoro.
 
         Ions use the electroneutral interface concentration times concentrate volumetric
         flow; water and neutral solutes use the bulk concentrate flows, so molalities are
@@ -2009,7 +1867,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             )
 
     def add_reaktoro_chemistry(self):
-        """One Reaktoro block per membrane, at the concentrate-side surface of the outlet node"""
+        """
+        Add one Reaktoro block per membrane, at the concentrate-side surface of the outlet node
+        """
         unit = self.unit
         pkg = unit.config.property_package
         props = unit.concentrate.properties[self._t0, self._x_out]
@@ -2026,9 +1886,10 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             opts = ReaktoroOptionsContainer()
             opts.system_state_option("temperature", props.temperature)
             opts.system_state_option("pressure", props.pressure)
-            opts.system_state_option("pH", self.splitter.splitter.pH)
+            # the blocks evaluate concentrate-side surfaces
+            opts.system_state_option("pH", self._inlet_pH("concentrate"))
             if self.config.track_pE:
-                opts.system_state_option("pE", self.splitter.splitter.pE)
+                opts.system_state_option("pE", self._inlet_pE("concentrate"))
             opts.aqueous_phase_option("composition", composition)
             opts["outputs"] = outputs
             opts.update_with_user_options(self.config.reaktoro_options)
@@ -2036,31 +1897,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             self.add_component(f"scaling_block_{mem}", ReaktoroBlock(**opts))
             self.scaling_blocks[mem] = self.find_component(f"scaling_block_{mem}")
 
-    def _scaling_composition(self, mem, x, interface=True):
-        """Pseudo-flows (mol/s) at node x in the form the scaling blocks take: the
-        concentrate-side interface composition of ``mem`` (interface=True) or the bulk
-        concentrate (interface=False)"""
-        unit = self.unit
-        pkg = unit.config.property_package
-        props = unit.concentrate.properties[self._t0, x]
-        q = value(
-            pyunits.convert(
-                props.flow_vol_phase["Liq"], to_units=pyunits.m**3 / pyunits.s
-            )
-        )
-        comp = {}
-        for j in pkg.component_list:
-            if interface and j in pkg.ion_set:
-                comp[j] = (
-                    value(unit.conc_mem_surf_mol_x[mem, CONC_SIDE[mem], self._t0, x, j])
-                    * q
-                )
-            else:
-                comp[j] = value(props.flow_mol_phase_comp["Liq", j])
-        return comp
-
     def calculate_scaling_profile(self, nodes=None, include_bulk=True):
-        """Scaling tendency along the flow path, computed after a solve.
+        """
+        Scaling tendency along the flow path, computed after a solve.
 
         The optimization only tracks scaling at the outlet node. This evaluates the
         same Reaktoro scaling blocks (same database, activity model, pH, pE,
@@ -2138,7 +1977,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 profile["outlet"][mem, s] = value(self.scaling_tendency[mem, s])
         return profile
 
-    def _initialize_interface_composition(self):
+    def initialize_interface_composition(self):
         unit = self.unit
         props = unit.concentrate.properties[self._t0, self._x_out]
         for (mem, j), con in self.eq_interface_flow_mol_phase_comp.items():
@@ -2150,16 +1989,18 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             iscale.set_scaling_factor(var, sf)
             iscale.constraint_scaling_transform(con, sf)
 
-    # ------------------------------------------------------------------ #
-    # standard REW unit hooks
-    # ------------------------------------------------------------------ #
     def set_optimization_operation(self):
         self.activate_scaling_constraints()
 
     def scale_before_initialization(self, **kwargs):
         iscale.set_scaling_factor(self.unit.cell_width, 10)
         iscale.set_scaling_factor(self.unit.cell_length, 10)
-        self.splitter.scale_before_initialization()
+        if self.config.add_splitter:
+            self.splitter.scale_before_initialization()
+        else:
+            iscale.set_scaling_factor(self.inlet_pH, 1)
+            if self.config.track_pE:
+                iscale.set_scaling_factor(self.inlet_pE, 1)
         for cv in ["diluate", "concentrate"]:
             blk = self.unit.find_component(cv)
             iscale.set_scaling_factor(blk.pH, 1)
@@ -2179,7 +2020,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 )
 
     def rescale_unit_variables(self, threshold=10.0, floor=1e-12):
-        """Reset WaterTAP ED variable scaling factors to 1/|value| where they are off by
+        """
+        Reset WaterTAP ED variable scaling factors to 1/|value| where they are off by
         more than ``threshold``.
 
         WaterTAP's default scaling factors for some stack variables (e.g. dl_thickness_x,
@@ -2205,18 +2047,23 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 n += 1
         return n
 
-    def _initialize_sequence(self, include_reaktoro=True):
-        # splitter -> WaterTAP ED (with WaterTAP's uniform polarization)
-        self.splitter.initialize()
+    def initialize_sequence(self, include_reaktoro=True):
+        # splitter -> ED
+        if self.config.add_splitter:
+            self.splitter.initialize()
+        else:
+            # solve channel property blocks so the inlet concentrations are available
+            self._warm_start_stack()
         for cv in ["diluate", "concentrate"]:
             blk = self.unit.find_component(cv)
-            blk.pH.set_value(value(self.splitter.splitter.pH))
+            blk.pH.set_value(value(self._inlet_pH(cv)))
             if self.config.track_pE:
-                blk.pE.set_value(value(self.splitter.splitter.pE))
+                blk.pE.set_value(value(self._inlet_pE(cv)))
         if self.config.estimate_membrane_transport_properties:
             self.calculate_membrane_transport_numbers()
-        propagate_state(self.splitter_to_diluate)
-        propagate_state(self.splitter_to_concentrate)
+        if self.config.add_splitter:
+            propagate_state(self.splitter_to_diluate)
+            propagate_state(self.splitter_to_concentrate)
         self._scale_empirical_limiting_current()
         self._warm_start_stack()
         self.unit.initialize()
@@ -2228,72 +2075,30 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         self.rescale_unit_variables()
         self.check_bulk_charge_balance()
         if self.config.membrane_charge_model == MembraneChargeModel.donnan:
-            self._initialize_membrane_phase()
+            self.initialize_membrane_phase()
         if self.config.electroneutral_membrane_diffusion:
             self.activate_electroneutral_mass_transfer()
         if (
             self.config.interface_concentration_model
             == InterfaceConcentrationModel.ion_specific
         ):
-            self._initialize_ion_specific_interface()
+            self.initialize_ion_specific_interface()
             self.activate_ion_specific_interface()
             # surface concentrations changed; update the membrane phase
             if self.config.membrane_charge_model == MembraneChargeModel.donnan:
-                self._initialize_membrane_phase()
+                self.initialize_membrane_phase()
         if include_reaktoro:
-            self._initialize_reaktoro()
+            self.initialize_reaktoro()
 
-    def _warm_start_stack(self):
-        """Start every node of both channels at its inlet state, with its property
-        block solved, before WaterTAP's stack initialization.
-
-        ``Electrodialysis1D.initialize`` sets every membrane-surface concentration from
-        ``concentrate.properties[...].conc_mol_phase_comp`` *before* it initializes
-        the channels, i.e. from the variable's default (500 mol/m3). For major ions
-        this is close enough; for trace ions (Ba2+ at ~1e-4 mol/m3) the start is
-        1e6-1e7 off in scaled terms and the stack solve does not converge.
-        """
-        unit = self.unit
-        x0 = self.length_domain.first()
-        for cv in ("diluate", "concentrate"):
-            block = getattr(unit, cv)
-            props = block.properties
-            for t in unit.flowsheet().time:
-                state = props[t, x0].define_state_vars()
-                for x in self.length_domain:
-                    if x == x0:
-                        continue
-                    for name, var in props[t, x].define_state_vars().items():
-                        for idx, vd in var.items():
-                            if not vd.fixed:
-                                vd.set_value(value(state[name][idx]))
-            # solve the property blocks so derived quantities (conc_mol_phase_comp,
-            # ...) are consistent with the state at every node
-            props.initialize(outlvl=idaeslog.WARNING)
-            # control-volume material flow terms (default 1 mol/s otherwise)
-            flow_terms = block.find_component("_flow_terms")
-            if flow_terms is not None:
-                for (t, x, p, j), var in flow_terms.items():
-                    var.set_value(
-                        value(props[t, x].get_material_flow_terms(p, j)),
-                        skip_validation=True,
-                    )
-
-    def _initialize_reaktoro(self):
+    def initialize_reaktoro(self):
         if self.config.add_reaktoro_chemistry:
-            self._initialize_interface_composition()
+            self.initialize_interface_composition()
             for blk in self.scaling_blocks.values():
                 blk.initialize()
 
-    def _has_diluate_film_surfaces(self):
-        return (
-            self.config.interface_concentration_model
-            == InterfaceConcentrationModel.ion_specific
-            and any(side == DIL_SIDE[mem] for mem, side in self.interface_surface_set)
-        )
-
     def initialize_unit(self, solver=None, homotopy_min_step=1e-3):
-        """Initialize the unit.
+        """
+        Initialize the unit.
 
         With ion-specific polarization on the diluate-side surfaces, the film model
         evaluated with the initial (nominal) transport numbers can predict negative
@@ -2304,73 +2109,49 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         solves (inlet state held fixed), before the Reaktoro blocks are initialized.
         """
         if not self._has_diluate_film_surfaces():
-            self._initialize_sequence()
+            self.initialize_sequence()
             return
         self.film_homotopy.set_value(0)
-        self._initialize_sequence(include_reaktoro=False)
+        self.initialize_sequence(include_reaktoro=False)
         self._ramp_film_homotopy(solver, homotopy_min_step)
-        self._initialize_reaktoro()
+        self.initialize_reaktoro()
 
-    def _ramp_film_homotopy(self, solver, min_step):
-        if solver is None:
-            solver = get_solver()
-        sp = self.splitter.splitter
-        inlet_vars = list(sp.inlet.vars.values()) + [sp.pH]
-        if sp.find_component("pE") is not None:
-            inlet_vars.append(sp.pE)
-        newly_fixed = [vd for v in inlet_vars for vd in v.values() if not vd.fixed]
-        for vd in newly_fixed:
-            vd.fix()
-        rkt_blocks = (
-            list(self.scaling_blocks.values())
-            if self.config.add_reaktoro_chemistry
-            else []
-        )
-        for blk in rkt_blocks:
-            blk.deactivate()
-        all_vars = list(self.component_data_objects(Var, descend_into=True))
-        try:
-            dof = degrees_of_freedom(self)
-            if dof != 0:
-                raise InitializationError(
-                    f"{self.name}: expected 0 degrees of freedom for the homotopy "
-                    f"solves with the inlet fixed, got {dof}."
-                )
-            cur, step = None, 0.25
-            while cur is None or cur < 1:
-                nxt = 0.0 if cur is None else min(1.0, cur + step)
-                saved = [v.value for v in all_vars]
-                self.film_homotopy.set_value(nxt)
-                result = solver.solve(self)
-                if check_optimal_termination(result):
-                    cur = nxt
-                    step *= 1.5
-                    self.rescale_unit_variables()
-                elif cur is None:
-                    raise InitializationError(
-                        f"{self.name}: solve without diluate-side film depletion failed."
-                    )
-                else:
-                    for v, val in zip(all_vars, saved):
-                        v.set_value(val, skip_validation=True)
-                    step /= 2
-                    if step < min_step:
-                        raise InitializationError(
-                            f"{self.name}: diluate-side film homotopy stalled at "
-                            f"film_homotopy={cur:.4g}."
-                        )
-        finally:
-            self.film_homotopy.set_value(1)
-            for vd in newly_fixed:
-                vd.unfix()
-            for blk in rkt_blocks:
-                blk.activate()
-
-    def _build_productivity_metrics(self):
-        """Membrane areas and area-normalized productivity (Expressions)"""
+    def build_performance_metrics(self):
+        """
+        Outlet salinities (Vars, so product_salinity can be fixed as a design target),
+        membrane areas and area-normalized productivity (Expressions)
+        """
         unit = self.unit
         t0 = unit.flowsheet().time.first()
         x0, xL = self.length_domain.first(), self.length_domain.last()
+        solutes = unit.ion_set | unit.solute_set
+
+        self.product_salinity = Var(
+            initialize=1,
+            bounds=(0, 1000),
+            units=pyunits.g / pyunits.liter,
+            doc="Salinity of the product stream",
+        )
+        self.disposal_salinity = Var(
+            initialize=1,
+            bounds=(0, 1e6),
+            units=pyunits.g / pyunits.liter,
+            doc="Salinity of the disposal stream",
+        )
+        self.eq_product_salinity = Constraint(
+            expr=self.product_salinity
+            == sum(
+                unit.diluate.properties[t0, xL].conc_mass_phase_comp["Liq", j]
+                for j in solutes
+            )
+        )
+        self.eq_disposal_salinity = Constraint(
+            expr=self.disposal_salinity
+            == sum(
+                unit.concentrate.properties[t0, xL].conc_mass_phase_comp["Liq", j]
+                for j in solutes
+            )
+        )
 
         self.cell_pair_area = Expression(
             expr=unit.cell_width * unit.cell_length * unit.cell_pair_num,
@@ -2407,6 +2188,88 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             "through each membrane), equivalents/(m2 h)",
         )
 
+    def build_mass_transfer_diagnostics(self):
+        """
+        Reporting expressions (no constraints use them): interface concentrations in
+        g/L, and the diluate ion mass transfer per cell pair split into migration and
+        back-diffusion, as the active mass-transfer constraint computes them.
+
+        With electroneutral_membrane_diffusion (default) the back-diffusion is the
+        zero-current flux summed over both membranes (membrane_diffusion_electroneutral)
+        and migration uses the model's membrane transport numbers (Donnan or fixed);
+        otherwise both follow WaterTAP's eq_mass_transfer_term_diluate. In either case
+        mass_transfer_net * cell_pair_num equals diluate.mass_transfer_term after
+        initialize_unit (which activates the electroneutral constraints).
+        Negative = ions leave the diluate.
+        """
+        unit = self.unit
+        pkg = unit.config.property_package
+        time = unit.flowsheet().time
+        electroneutral = self.config.electroneutral_membrane_diffusion
+
+        @unit.Expression(
+            unit.membrane_set,
+            unit.electrode_side_set,
+            time,
+            self.length_domain,
+            pkg.ion_set,
+        )
+        def conc_mem_surf_mass_x(blk, mem, side, t, x, j):
+            return pyunits.convert(
+                blk.conc_mem_surf_mol_x[mem, side, t, x, j] * pkg.mw_comp[j],
+                to_units=pyunits.gram / pyunits.liter,
+            )
+
+        def t_mem(mem, t, x, j):
+            if electroneutral:
+                return self._membrane_trans_number(mem, t, x, j)
+            return unit.ion_trans_number_membrane[mem, j]
+
+        @self.Expression(time, self.length_domain, pkg.ion_set)
+        def mass_transfer_migration_term(b, t, x, j):
+            """Migration of ion j out of the diluate, per cell pair (mol/s)"""
+            return (
+                -unit.cell_width
+                * (t_mem("cem", t, x, j) - t_mem("aem", t, x, j))
+                * unit.current_utilization
+                * unit.current_density_x[t, x]
+                / (self._z(j) * self._F)
+            )
+
+        @self.Expression(time, self.length_domain, pkg.ion_set)
+        def mass_transfer_diffusion_term(b, t, x, j):
+            """Back-diffusion of ion j into the diluate, per cell pair (mol/s)"""
+            if electroneutral:
+                return sum(
+                    b.membrane_diffusion_electroneutral[mem, t, x, j]
+                    for mem in unit.membrane_set
+                )
+            return unit.cell_width * (
+                unit.solute_diffusivity_membrane["cem", j]
+                / unit.membrane_thickness["cem"]
+                * (
+                    unit.conc_mem_surf_mol_x["cem", "cathode_left", t, x, j]
+                    - unit.conc_mem_surf_mol_x["cem", "anode_right", t, x, j]
+                )
+                + unit.solute_diffusivity_membrane["aem", j]
+                / unit.membrane_thickness["aem"]
+                * (
+                    unit.conc_mem_surf_mol_x["aem", "anode_right", t, x, j]
+                    - unit.conc_mem_surf_mol_x["aem", "cathode_left", t, x, j]
+                )
+            )
+
+        @self.Expression(time, self.length_domain, pkg.ion_set)
+        def mass_transfer_net(b, t, x, j):
+            """
+            Net ion transfer into the diluate per cell pair (mol/s): negative =
+            desalting; positive = back-diffusion outpaces migration
+            """
+            return (
+                b.mass_transfer_migration_term[t, x, j]
+                + b.mass_transfer_diffusion_term[t, x, j]
+            )
+
     def get_model_state_dict(self):
         unit = self.unit
         t0, xL = self._t0, self._x_out
@@ -2426,13 +2289,13 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 "Total membrane area (CEM + AEM)": self.membrane_area,
                 "Productivity (L/m2/h)": self.productivity,
                 "Salt removal flux (eq/m2/h)": self.salt_removal_flux,
-                "Feed pH": self.splitter.splitter.pH,
+                "Feed pH": self._inlet_pH("diluate"),
                 "Diluate (product) pH": unit.diluate.pH,
                 "Concentrate (brine) pH": unit.concentrate.pH,
             },
         }
         if self.config.track_pE:
-            state["ED operation"]["Feed pE"] = self.splitter.splitter.pE
+            state["ED operation"]["Feed pE"] = self._inlet_pE("diluate")
             state["ED operation"]["Diluate (product) pE"] = unit.diluate.pE
             state["ED operation"]["Concentrate (brine) pE"] = unit.concentrate.pE
         for mem in unit.membrane_set:
@@ -2486,3 +2349,262 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                             mem, t0, xL, j
                         ]
         return state
+
+    def _resolve_config(self):
+        """Fill in the options whose default depends on membrane_charge_model"""
+        cfg = self.config
+        donnan = cfg.membrane_charge_model == MembraneChargeModel.donnan
+        if cfg.ion_specific_surfaces is None:
+            cfg.ion_specific_surfaces = (
+                IonSpecificSurfaces.all if donnan else IonSpecificSurfaces.concentrate
+            )
+        if cfg.membrane_transport_numbers is None:
+            cfg.membrane_transport_numbers = (
+                MembraneTransportNumbers.donnan
+                if donnan
+                else MembraneTransportNumbers.fixed
+            )
+        if cfg.membrane_diffusion_basis is None:
+            cfg.membrane_diffusion_basis = (
+                MembraneDiffusionBasis.membrane_coion
+                if donnan
+                else MembraneDiffusionBasis.solution
+            )
+        if not donnan and (
+            cfg.membrane_transport_numbers == MembraneTransportNumbers.donnan
+            or cfg.membrane_diffusion_basis != MembraneDiffusionBasis.solution
+        ):
+            raise ConfigurationError(
+                "MembraneTransportNumbers.donnan and membrane-phase diffusion "
+                "(MembraneDiffusionBasis.membrane/membrane_coion) require "
+                "MembraneChargeModel.donnan."
+            )
+        if (
+            donnan
+            and not cfg.electroneutral_membrane_diffusion
+            and (
+                cfg.membrane_transport_numbers == MembraneTransportNumbers.donnan
+                or cfg.membrane_diffusion_basis != MembraneDiffusionBasis.solution
+            )
+        ):
+            raise ConfigurationError(
+                "Donnan transport numbers / membrane-phase diffusion enter through the "
+                "zero-current mass-transfer constraints; set "
+                "electroneutral_membrane_diffusion=True."
+            )
+
+        for opt, sign in (("ref_cation", 1), ("ref_anion", -1)):
+            ion = getattr(cfg, opt)
+            if ion not in ION_PROPERTIES:
+                raise ConfigurationError(
+                    f"{opt}: no data for {ion!r} in ION_PROPERTIES"
+                )
+            if ION_PROPERTIES[ion]["charge"] * sign <= 0:
+                kind = "cation" if sign > 0 else "anion"
+                raise ConfigurationError(f"{opt}: {ion!r} is not an {kind}")
+
+        sel = cfg.membrane_selectivity or {}
+        unknown = sorted(
+            {j for (_, j) in sel} - set(cfg.default_property_package.ion_set)
+        )
+        if unknown:
+            raise ConfigurationError(
+                f"membrane_selectivity: {unknown} not in the property package ion set"
+            )
+
+    def _inlet_pH(self, cv="diluate"):
+        """Feed pH of a channel: the splitter pH, or the channel's own inlet pH"""
+        if self.config.add_splitter:
+            return self.splitter.splitter.pH
+        return self.inlet_pH[cv]
+
+    def _inlet_pE(self, cv="diluate"):
+        if self.config.add_splitter:
+            return self.splitter.splitter.pE
+        return self.inlet_pE[cv]
+
+    def _z(self, j):
+        return self.unit.config.property_package.charge_comp[j]
+
+    def _bulk_props(self, mem, side, t, x):
+        """
+        State block of the channel adjacent to a membrane surface
+        """
+        if side == CONC_SIDE[mem]:
+            return self.unit.concentrate.properties[t, x]
+        return self.unit.diluate.properties[t, x]
+
+    def _is_counter_ion(self, mem, j):
+        return math.copysign(1, value(self._z(j))) == MEM_SIGN[mem]
+
+    def _membrane_trans_number(self, mem, t, x, j):
+        """
+        Transport number of ion j in membrane mem used in the mass-transfer and film terms
+        """
+        if self.config.membrane_transport_numbers == MembraneTransportNumbers.donnan:
+            return self.membrane_trans_number_x[mem, t, x, j]
+        return self.unit.ion_trans_number_membrane[mem, j]
+
+    def _membrane_diffusion_conc(self, mem, side, t, x, j):
+        """
+        Concentration at a membrane face that drives Fickian diffusion through the membrane
+        """
+        basis = self.config.membrane_diffusion_basis
+        if basis == MembraneDiffusionBasis.membrane_coion and self._is_counter_ion(
+            mem, j
+        ):
+            return 0
+        if basis in (
+            MembraneDiffusionBasis.membrane,
+            MembraneDiffusionBasis.membrane_coion,
+        ):
+            return self.conc_membrane_mol[mem, side, t, x, j]
+        return self.unit.conc_mem_surf_mol_x[mem, side, t, x, j]
+
+    def _upwind_face(self, mem, j):
+        """
+        Face an ion migrates in from: diluate face for counter-ions, concentrate face for co-ions
+        """
+        return DIL_SIDE[mem] if self._is_counter_ion(mem, j) else CONC_SIDE[mem]
+
+    def _scale_empirical_limiting_current(self):
+        unit = self.unit
+        con = unit.find_component("eq_current_dens_lim_x_adjustable")
+        if con is None:
+            return
+        iscale.set_scaling_factor(unit.limiting_current_coeff, 1 / 25)
+        iscale.set_scaling_factor(unit.limiting_current_velocity_exponent, 1)
+        for (t, x), c in con.items():
+            sf = iscale.get_scaling_factor(unit.current_dens_lim_x[t, x])
+            iscale.constraint_scaling_transform(c, sf if sf is not None else 1e-2)
+
+    def _scaling_composition(self, mem, x, interface=True):
+        """
+        Pseudo-flows (mol/s) at node x in the form the scaling blocks take: the
+        concentrate-side interface composition of ``mem`` (interface=True) or the bulk
+        concentrate (interface=False)
+        """
+        unit = self.unit
+        pkg = unit.config.property_package
+        props = unit.concentrate.properties[self._t0, x]
+        q = value(
+            pyunits.convert(
+                props.flow_vol_phase["Liq"], to_units=pyunits.m**3 / pyunits.s
+            )
+        )
+        comp = {}
+        for j in pkg.component_list:
+            if interface and j in pkg.ion_set:
+                comp[j] = (
+                    value(unit.conc_mem_surf_mol_x[mem, CONC_SIDE[mem], self._t0, x, j])
+                    * q
+                )
+            else:
+                comp[j] = value(props.flow_mol_phase_comp["Liq", j])
+        return comp
+
+    def _warm_start_stack(self):
+        """
+        Start every node of both channels at its inlet state, with its property
+        block solved, before WaterTAP's stack initialization.
+
+        ``Electrodialysis1D.initialize`` sets every membrane-surface concentration from
+        ``concentrate.properties[...].conc_mol_phase_comp`` before initializing channels.
+        i.e. from the variable's default (500 mol/m3).
+        """
+        unit = self.unit
+        x0 = self.length_domain.first()
+        for cv in ("diluate", "concentrate"):
+            block = getattr(unit, cv)
+            props = block.properties
+            for t in unit.flowsheet().time:
+                state = props[t, x0].define_state_vars()
+                for x in self.length_domain:
+                    if x == x0:
+                        continue
+                    for name, var in props[t, x].define_state_vars().items():
+                        for idx, vd in var.items():
+                            if not vd.fixed:
+                                vd.set_value(value(state[name][idx]))
+            # solve the property blocks so derived quantities are consistent
+            # with the state at every node
+            props.initialize(outlvl=idaeslog.WARNING)
+            # control-volume material flow terms (default 1 mol/s otherwise)
+            flow_terms = block.find_component("_flow_terms")
+            if flow_terms is not None:
+                for (t, x, p, j), var in flow_terms.items():
+                    var.set_value(
+                        value(props[t, x].get_material_flow_terms(p, j)),
+                        skip_validation=True,
+                    )
+
+    def _has_diluate_film_surfaces(self):
+        return (
+            self.config.interface_concentration_model
+            == InterfaceConcentrationModel.ion_specific
+            and any(side == DIL_SIDE[mem] for mem, side in self.interface_surface_set)
+        )
+
+    def _ramp_film_homotopy(self, solver, min_step):
+        if solver is None:
+            solver = get_solver()
+        if self.config.add_splitter:
+            sp = self.splitter.splitter
+            inlet_vars = list(sp.inlet.vars.values()) + [sp.pH]
+            if sp.find_component("pE") is not None:
+                inlet_vars.append(sp.pE)
+        else:
+            inlet_vars = (
+                list(self.unit.inlet_diluate.vars.values())
+                + list(self.unit.inlet_concentrate.vars.values())
+                + [self.inlet_pH]
+            )
+            if self.config.track_pE:
+                inlet_vars.append(self.inlet_pE)
+        newly_fixed = [vd for v in inlet_vars for vd in v.values() if not vd.fixed]
+        for vd in newly_fixed:
+            vd.fix()
+        rkt_blocks = (
+            list(self.scaling_blocks.values())
+            if self.config.add_reaktoro_chemistry
+            else []
+        )
+        for blk in rkt_blocks:
+            blk.deactivate()
+        all_vars = list(self.component_data_objects(Var, descend_into=True))
+        try:
+            dof = degrees_of_freedom(self)
+            if dof != 0:
+                raise InitializationError(
+                    f"{self.name}: expected 0 degrees of freedom for the homotopy "
+                    f"solves with the inlet fixed, got {dof}."
+                )
+            cur, step = None, 0.25
+            while cur is None or cur < 1:
+                nxt = 0.0 if cur is None else min(1.0, cur + step)
+                saved = [v.value for v in all_vars]
+                self.film_homotopy.set_value(nxt)
+                result = solver.solve(self)
+                if check_optimal_termination(result):
+                    cur = nxt
+                    step *= 1.5
+                    self.rescale_unit_variables()
+                elif cur is None:
+                    raise InitializationError(
+                        f"{self.name}: solve without diluate-side film depletion failed."
+                    )
+                else:
+                    for v, val in zip(all_vars, saved):
+                        v.set_value(val, skip_validation=True)
+                    step /= 2
+                    if step < min_step:
+                        raise InitializationError(
+                            f"{self.name}: diluate-side film homotopy stalled at "
+                            f"film_homotopy={cur:.4g}."
+                        )
+        finally:
+            self.film_homotopy.set_value(1)
+            for vd in newly_fixed:
+                vd.unfix()
+            for blk in rkt_blocks:
+                blk.activate()

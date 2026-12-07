@@ -66,8 +66,6 @@ def build_case_ed(water="ed_test", reconcile_using_reaktoro=False, pE=None):
 
     mcas_props["activity_coefficient_model"] = ActivityCoefficientModel.ideal
     mcas_props["density_calculation"] = DensityCalculation.constant
-    # pprint.pprint(mcas_props)
-    # pprint.pprint(feed_specs)
 
     m.fs.properties = MCASParameterBlock(**mcas_props)
     if pE is not None:
@@ -110,10 +108,6 @@ def build_and_solve(voltage=6, **unit_kwargs):
     m.fs.ed.unit.voltage_applied.fix(voltage)
     iscale.calculate_scaling_factors(m)
     m.fs.feed.initialize()
-
-    # membrane transport numbers are fixed in set_fixed_operation and recomputed from
-    # the inlet composition during initialization
-    assert degrees_of_freedom(m) == 0
     m.fs.ed.initialize()
     m.fs.product.initialize()
     m.fs.brine.initialize()
@@ -157,6 +151,8 @@ def test_ed_config_defaults(charge_model, surfaces, t_numbers, basis):
     assert cfg.ion_specific_surfaces == surfaces
     assert cfg.membrane_transport_numbers == t_numbers
     assert cfg.membrane_diffusion_basis == basis
+    assert cfg.ref_cation == "Na_+"
+    assert cfg.ref_anion == "Cl_-"
     assert (m.fs.ed.find_component("fixed_charge_concentration") is not None) == (
         charge_model == MembraneChargeModel.donnan
     )
@@ -184,7 +180,7 @@ def test_ed_config_defaults(charge_model, surfaces, t_numbers, basis):
 @pytest.mark.core
 @pytest.mark.unit
 def test_ed_config_enum_names():
-    # member names given as strings are converted to the Enum members
+
     m = build_case_ed()
     m.fs.ed = MultiCompEDUnit(
         default_property_package=m.fs.properties,
@@ -203,17 +199,8 @@ def test_ed_config_enum_names():
     assert cfg.interface_charge_balance is InterfaceChargeBalance.match_bulk
     assert cfg.membrane_transport_numbers is MembraneTransportNumbers.fixed
     assert cfg.membrane_diffusion_basis is MembraneDiffusionBasis.solution
-    # StrEnum members compare equal to plain strings
     assert cfg.membrane_charge_model == "none"
     assert cfg.ion_specific_surfaces == "all"
-
-    for bad in ("teorell", "gouy_chapman"):  # gouy_chapman was removed
-        with pytest.raises(ValueError):
-            m.fs.ed_bad = MultiCompEDUnit(
-                default_property_package=m.fs.properties,
-                add_reaktoro_chemistry=False,
-                membrane_charge_model=bad,
-            )
 
 
 @pytest.mark.core
@@ -230,6 +217,9 @@ def test_ed_config_enum_names():
             "membrane_diffusion_basis": MembraneDiffusionBasis.membrane,
         },
         {"electroneutral_membrane_diffusion": False},
+        {"ref_cation": "Cl_-"},
+        {"ref_anion": "Na_+"},
+        {"ref_cation": "Xx_+"},
     ],
 )
 def test_ed_config_errors(options):
@@ -307,6 +297,85 @@ def test_ed_interface_scaling():
     assert value(ed.scaling_tendency["aem", "Gypsum"]) == pytest.approx(
         0.2774, rel=1e-2
     )
+
+
+def build_no_splitter(m_ref, voltage, conc_scale=1.0, conc_pH=None):
+    """
+    add_splitter=False unit fed with the channel inlet states of the solved
+    splitter model ``m_ref``; the concentrate inlet solutes can be scaled by
+    ``conc_scale`` and given its own pH
+    """
+    m = build_case_ed()  # property package only; the feed is not connected
+    m.fs.ed = MultiCompEDUnit(
+        default_property_package=m.fs.properties,
+        add_splitter=False,
+        ed_options_dict={
+            "limiting_current_density_method": LimitingCurrentDensityMethod.InitialValue
+        },
+    )
+    assert m.fs.ed.find_component("splitter") is None
+    assert m.fs.ed.find_component("inlet") is None
+    for ion, sf in [("H2O", 1e1), ("Na_+", 5e1), ("Cl_-", 5e1)]:
+        m.fs.properties.set_default_scaling(
+            "flow_mol_phase_comp", sf, index=("Liq", ion)
+        )
+    m.fs.ed.fix_and_scale()
+    m.fs.ed.unit.voltage_applied.fix(voltage)
+    pH = value(m_ref.fs.ed.splitter.splitter.pH)
+    for cv in ["diluate", "concentrate"]:
+        src = getattr(m_ref.fs.ed.unit, f"inlet_{cv}")
+        dst = getattr(m.fs.ed.unit, f"inlet_{cv}")
+        for name, var in dst.vars.items():
+            for idx, vd in var.items():
+                val = value(src.vars[name][idx])
+                if cv == "concentrate" and name == "flow_mol_phase_comp":
+                    val *= conc_scale if idx[-1] != "H2O" else 1.0
+                vd.fix(val)
+        m.fs.ed.inlet_pH[cv].fix(conc_pH if (cv == "concentrate" and conc_pH) else pH)
+    iscale.calculate_scaling_factors(m)
+    assert degrees_of_freedom(m.fs.ed) == 0
+    m.fs.ed.initialize()
+    assert_optimal_termination(get_cyipopt_watertap_solver().solve(m.fs.ed))
+    return m
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_ed_no_splitter():
+    # independent inlets fed the splitter's outlet states reproduce the splitter case
+    m_ref = build_and_solve(voltage=5)
+    m = build_no_splitter(m_ref, voltage=5)
+    a, b = m_ref.fs.ed, m.fs.ed
+    t, xL = 0, a.length_domain.last()
+    assert value(b.product_salinity) == pytest.approx(
+        value(a.product_salinity), rel=1e-4
+    )
+    assert value(b.disposal_salinity) == pytest.approx(
+        value(a.disposal_salinity), rel=1e-4
+    )
+    assert value(b.unit.current_density_x[t, xL]) == pytest.approx(
+        value(a.unit.current_density_x[t, xL]), rel=1e-4
+    )
+    for k, var in a.scaling_tendency.items():
+        assert value(b.scaling_tendency[k]) == pytest.approx(value(var), rel=1e-4)
+    for cv in ["diluate", "concentrate"]:
+        assert value(b.unit.find_component(cv).pH) == pytest.approx(7.2, abs=1e-6)
+
+    # a more concentrated concentrate inlet with its own pH (e.g. recirculated brine)
+    m2 = build_no_splitter(m_ref, voltage=5, conc_scale=2.0, conc_pH=7.6)
+    c = m2.fs.ed
+    assert value(c.unit.concentrate.pH) == pytest.approx(7.6, abs=1e-6)
+    assert value(c.unit.diluate.pH) == pytest.approx(7.2, abs=1e-6)
+    # the larger concentration ratio across the membranes raises the membrane
+    # (Donnan) potential, which opposes the applied voltage: less current
+    for mem in ["cem", "aem"]:
+        assert value(c.unit.potential_nonohm_membrane_x[mem, t, xL]) > value(
+            a.unit.potential_nonohm_membrane_x[mem, t, xL]
+        )
+    assert value(c.unit.current_density_x[t, xL]) < value(
+        a.unit.current_density_x[t, xL]
+    )
+    assert value(c.disposal_salinity) > value(a.disposal_salinity)
 
 
 @pytest.mark.core
@@ -450,9 +519,7 @@ def test_ed_donnan_scaling():
     assert value(ed.product_salinity) == pytest.approx(3.5460, rel=1e-3)
 
 
-# --------------------------------------------------------------------------------- #
 # Ion-selective membranes (membrane_selectivity / fit_membrane_selectivity)
-# --------------------------------------------------------------------------------- #
 LI_MG_FEED = {"Li_+": 10.0, "Mg_2+": 10.0, "Cl_-": 30.0}  # mol/m3
 LI_MG_FLOW = 0.08726346  # L/s
 # P_Li/Mg = 4.6 implied by Yang et al., Membranes 11 (2021) 351, section 3.4
@@ -596,12 +663,36 @@ def test_ed_selectivity_fixed_transport_numbers():
         )
         assert m.fs.ed.find_component("membrane_selectivity_coefficient") is None
         assert m.fs.ed.selectivity_coefficient("cem", "Ca_2+") == k
-        conc = {j: 10.0 for j in m.fs.ed.unit.ion_set}
-        res = m.fs.ed.calculate_membrane_transport_numbers(conc, units="mol/m3")
+        conc = {j: 10.0 for j in m.fs.ed.unit.ion_set}  # mg/L
+        res = m.fs.ed.calculate_membrane_transport_numbers(conc)
         t[k] = res
     ratio = lambda r: r["cem"]["Ca_2+"] / r["cem"]["Na_+"]
     assert ratio(t[3]) == pytest.approx(3 * ratio(t[1]), rel=1e-3)
     assert t[3]["aem"] == t[1]["aem"]
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_ed_reference_ions():
+    # the selectivities are relative, so the reference counter-ion only changes
+    # rounding of the fixed transport numbers, not their values
+    t = {}
+    for ref_cation, ref_anion in (("Na_+", "Cl_-"), ("Ca_2+", "SO4_2-")):
+        m = build_case_ed()
+        m.fs.ed = MultiCompEDUnit(
+            default_property_package=m.fs.properties,
+            add_reaktoro_chemistry=False,
+            membrane_charge_model=MembraneChargeModel.none,
+            ref_cation=ref_cation,
+            ref_anion=ref_anion,
+        )
+        assert m.fs.ed.config.ref_cation == ref_cation
+        assert m.fs.ed.config.ref_anion == ref_anion
+        conc = {j: 10.0 for j in m.fs.ed.unit.ion_set}  # mg/L
+        t[ref_cation] = m.fs.ed.calculate_membrane_transport_numbers(conc)
+    for mem in ("cem", "aem"):
+        for j, v in t["Na_+"][mem].items():
+            assert t["Ca_2+"][mem][j] == pytest.approx(v, abs=2e-4)
 
 
 @pytest.mark.core

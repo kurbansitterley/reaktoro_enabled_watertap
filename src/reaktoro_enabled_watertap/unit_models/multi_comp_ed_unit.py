@@ -454,8 +454,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             description="Dict of scalants to track and their maximum scaling tendency",
             doc="""
             {'Scalant': maximum scaling tendency}. Scaling tendency is tracked at the
-            concentrate-side surface of both the CEM and the AEM. The maximum-scaling
-            constraints are deactivated until set_optimization_operation is called.
+            concentrate-side surface of both the CEM and the AEM.
             """,
         ),
     )
@@ -1122,15 +1121,16 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             initialize=[(m, s) for m in mems for s in unit.electrode_side_set],
             ordered=True,
         )
-        # default 4.8 mol/L: see the reference in set_fixed_operation (Mubita et al. 2022)
+        # default is 4.8 mol/L (Mubita et al. 2022)
+        default_fc_conc = value(
+            pyunits.convert(
+                4.8 * pyunits.mol / pyunits.L,
+                to_units=pyunits.mol / pyunits.m**3,
+            )
+        )
         self.fixed_charge_concentration = Var(
             mems,
-            initialize=value(
-                pyunits.convert(
-                    4.8 * pyunits.mol / pyunits.L,
-                    to_units=pyunits.mol / pyunits.m**3,
-                )
-            ),
+            initialize=default_fc_conc,
             bounds=(0, None),
             units=pyunits.mol / pyunits.m**3,
             doc="Magnitude of the fixed charge concentration per volume of membrane water (CEM negative, AEM positive)",
@@ -1163,8 +1163,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             initialize=lambda b, mem, j: sel.get((mem, j), 1.0),
             bounds=(1e-8, None),
             units=pyunits.dimensionless,
-            doc="Specific selectivity coefficient K_j of the Donnan partition "
-            "(1 = ideal; set by the membrane_selectivity option)",
+            doc="Specific selectivity coefficient K_j of the Donnan partition (1 = ideal)",
         )
         self.membrane_selectivity_coefficient.fix()
 
@@ -1362,7 +1361,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         self.eq_dl_thickness_concentrate.deactivate()
 
     def activate_concentrate_dl_thickness(self):
-        """Swap WaterTAP's concentrate-side dl_thickness equations for the hydrodynamic one"""
+        """
+        Swap WaterTAP's concentrate-side dl_thickness equations for the hydrodynamic one
+        """
         unit = self.unit
         for (mem, t, x), con in self.eq_dl_thickness_concentrate.items():
             wt = unit.eq_dl_thickness[mem, CONC_SIDE[mem], t, x]
@@ -1805,6 +1806,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             iscale.constraint_scaling_transform(con, sf)
 
     def set_optimization_operation(self):
+        # TODO: voltage, split_fraction, cell geometry
         self.activate_scaling_constraints()
 
     def scale_before_initialization(self, **kwargs):

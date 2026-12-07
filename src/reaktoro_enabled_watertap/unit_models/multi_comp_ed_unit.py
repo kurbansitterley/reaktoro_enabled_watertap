@@ -416,10 +416,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             domain=bool,
             description="if pE should be tracked in the model",
             doc="""
-            If True, pE is carried through the unit like pH: the inlet port takes the
-            feed pE (splitter), both outlets keep it (no redox chemistry in the
-            stack) and pass it downstream, and the scaling blocks use it as an input.
-            Upstream and downstream units must also be built with track_pE=True.
+            Providing True will add pE variable to the model and track it
             """,
         ),
     )
@@ -429,8 +426,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             default=None,
             description="Options for ED, will override the defaults",
             doc="""
-            Provide dict with options to change CONFIG defaults in ED model,
-            This will update default dictionary. 
+            Provide dict with options for WaterTAP ED 1D CONFIG. 
             """,
         ),
     )
@@ -451,7 +447,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             """,
         ),
     )
-
     CONFIG.declare(
         "selected_scalants",
         ConfigValue(
@@ -841,7 +836,14 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         # Mubita et al., Sep. Purif. Technol. 292 (2022) 120944, Table 1; the same table
         # gives 4.52-8.70 M for other commercial membranes (Neosepta CMX 8.70, AMX 7.56)
         if self.config.membrane_charge_model == MembraneChargeModel.donnan:
-            self.fixed_charge_concentration.fix(4800)  # mol/m3 = 4.8 mol/L
+            self.fixed_charge_concentration.fix(
+                value(
+                    pyunits.convert(
+                        4.8 * pyunits.mol / pyunits.L,
+                        to_units=pyunits.mol / pyunits.m**3,
+                    )
+                )
+            )
 
         # membrane transport numbers and diffusivities for every ion; recomputed from
         # the actual inlet at initialization if estimate_membrane_transport_properties
@@ -910,7 +912,19 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             )
         if concentrations is None:
             concentrations = self.get_inlet_conc_ppm() or {j: 1.0 for j in ions}
-        conc = {j: concentrations[j] / ION_PROPERTIES[j]["molar_mass"] for j in ions}
+        # mg/L -> mol/m3 (only ratios of these are used below)
+        conc = {
+            j: value(
+                pyunits.convert(
+                    concentrations[j]
+                    * pyunits.mg
+                    / pyunits.L
+                    / (ION_PROPERTIES[j]["molar_mass"] * pyunits.g / pyunits.mol),
+                    to_units=pyunits.mol / pyunits.m**3,
+                )
+            )
+            for j in ions
+        }
 
         result = {"D_m_si": {}}
         refs = [("cem", self.config.ref_cation, 1), ("aem", self.config.ref_anion, -1)]
@@ -1111,7 +1125,12 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         # default 4.8 mol/L: see the reference in set_fixed_operation (Mubita et al. 2022)
         self.fixed_charge_concentration = Var(
             mems,
-            initialize=4800,
+            initialize=value(
+                pyunits.convert(
+                    4.8 * pyunits.mol / pyunits.L,
+                    to_units=pyunits.mol / pyunits.m**3,
+                )
+            ),
             bounds=(0, None),
             units=pyunits.mol / pyunits.m**3,
             doc="Magnitude of the fixed charge concentration per volume of membrane water (CEM negative, AEM positive)",

@@ -12,3 +12,4 @@
 src/reaktoro_enabled_watertap/flowsheets/ro_init_benchmark/
 
 *.DS_Store
+*.vscode

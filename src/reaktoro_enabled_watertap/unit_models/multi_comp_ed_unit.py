@@ -10,184 +10,6 @@
 # "https://https://github.com/watertap-org/reaktoro_enabled_watertap"
 #################################################################################
 
-"""
-Multi-component electrodialysis (ED) unit with mineral-scaling prediction at the
-membrane/solution interface.
-
-Wraps WaterTAP's ``Electrodialysis1D`` (fed by a pH-tracking splitter that divides the
-inlet between diluate and concentrate) and adds a charge-conserving correction to
-membrane back-diffusion (0), a hydrodynamic concentrate-side diffusion layer (0b) and
-three layers of interfacial physics, in the order they are evaluated:
-
-1. Ion-specific concentration polarization with electroneutrality
-   ---------------------------------------------------------------
-   WaterTAP applies one polarization factor to every ion,
-   ``c_int = c_b (1 +/- i/i_lim)``. That is the binary-electrolyte (NaCl) result: it is
-   neutral by construction but it polarizes Ca2+ exactly as much as Na+, which misses
-   the point for scaling. Here each ion gets its own linear film (Nernst layer) balance.
-   The difference between what the membrane carries and what solution migration supplies
-   must be made up by diffusion across a layer of thickness delta:
-
-       c*_j = c_b,j + s * m * (eta * t_m,j - t_b,j) * i * delta / (z_j F D_j)
-
-   with s = +1 on the concentrate side and -1 on the diluate side, and m = +1 for the CEM
-   and -1 for the AEM. Because D_j and t_j are ion-specific, sum(z_j c*_j) != 0 in
-   general. Electroneutrality is restored with the electric field that develops in the
-   diffusion layer: one dimensionless diffusion-layer potential Phi (= F dpsi / RT) per
-   surface, so that
-
-       c_int,j = c*_j * exp(-z_j Phi)        and        sum_j z_j c_int,j = 0.
-
-   For a binary electrolyte this reduces, to first order in i/i_lim, to WaterTAP's
-   expression with the ambipolar salt diffusivity (the same D_eff that WaterTAP's
-   ``dl_thickness_x`` uses), so the two models agree for NaCl.
-
-2. Membrane fixed charge (``membrane_charge_model``, a ``MembraneChargeModel``)
-   ----------------------------------------------------------------------------
-   Model-choice options are StrEnums (``MembraneChargeModel``, ``MembraneTransportNumbers``,
-   ``MembraneDiffusionBasis``, ``IonSpecificSurfaces``, ``ConcentrateDLThicknessMethod``,
-   ``InterfaceConcentrationModel``, ``InterfaceChargeBalance``);
-   plain strings are accepted and compare equal, e.g. ``"donnan"``.
-
-   ``MembraneChargeModel.donnan`` (default): fixed charge concentration X inside each membrane
-   (``fixed_charge_concentration``). At each of the four membrane faces the membrane
-   phase is in equilibrium with the adjacent electroneutral solution c_int:
-
-       cbar_j = K_j * c_int,j * exp(-z_j * y_D)               (partitioning)
-       sum_j z_j cbar_j = +X (CEM, fixed charge -X),  -X (AEM)  (membrane electroneutrality)
-
-   y_D = F*Delta_phi_D/RT is the Donnan potential (membrane minus solution). Counter-ions
-   are enriched and co-ions excluded, multivalent counter-ions most. K_j
-   (``membrane_selectivity_coefficient[mem, j]``, default 1 = ideal Donnan) is a
-   specific selectivity (affinity) coefficient: the part of the partition that charge
-   alone does not explain, i.e. the ratio of solution to membrane activity
-   coefficients, or exp(mu_j) in the ion-affinity form of Mubita et al. (2022). Only
-   ratios of K_j between ions of the same membrane matter. Set K_j through the
-   ``membrane_selectivity`` option, or fit it to a measured permselectivity with
-   ``fit_membrane_selectivity`` (see "Ion-selective membranes" below). The membrane
-   phase feeds back into ED performance through two options:
-
-   * ``membrane_transport_numbers=MembraneTransportNumbers.donnan``: transport numbers follow the local membrane
-     composition on the face an ion migrates in from (diluate face for counter-ions,
-     concentrate face for co-ions),
-
-         tbar_j = z_j^2 Dbar_j cbar_j,up / sum_k z_k^2 Dbar_k cbar_k,up
-
-     so a depleted ion's transport number goes to zero. These replace the fixed
-     ``ion_trans_number_membrane`` in the mass-transfer and film equations; WaterTAP's own
-     diffusion-layer thickness and membrane-potential equations still use the fixed
-     (nominal) values.
-   * ``membrane_diffusion_basis=MembraneDiffusionBasis.membrane_coion``: back-diffusion is driven by the
-     co-ion membrane-phase gradient (classical co-ion-limited salt leakage); counter-ions
-     follow through the zero-current correction (0). ``membrane`` also lets counter-ions
-     interdiffuse down their membrane-phase gradients; with ideal partitioning this makes
-     Ca2+ cycle through the membrane (low current efficiency). ``solution`` is
-     WaterTAP-like.
-
-   ``MembraneChargeModel.none``: no membrane charge model; fixed transport numbers, solution-driven
-   back-diffusion.
-
-3. Reaktoro scaling tendency
-   -------------------------
-   Reaktoro is given the *electroneutral* interface composition (c_int) on the
-   concentrate-side surface of each membrane at the channel outlet. Across the Donnan
-   interface each ion is in electrochemical equilibrium, so for any neutral mineral
-   M = sum_j nu_j ion_j (sum_j nu_j z_j = 0) the Boltzmann factors cancel in the ion
-   activity product:
-
-       prod_j cbar_j^nu_j = prod_j c_int,j^nu_j * exp(-y_D * sum_j nu_j z_j) = prod_j c_int,j^nu_j
-
-   The saturation index inside the membrane (or within any double layer at its charged
-   surface) therefore equals the saturation index at the interface (ideal-solution limit). The same cancellation
-   applies to acid/base speciation. This is why the membrane-phase
-   concentrations must *not* be passed to Reaktoro: they are not charge balanced, and
-   reaktoro-pse would force them neutral by adding or removing the charge-balance
-   element (Cl by default), which gives a wrong answer. The membrane charge changes the
-   saturation index only through non-ideal effects (activity coefficients at the surface
-   ionic strength, ion size, dielectric decrement) and indirectly, through transport
-   numbers and back-diffusion, which change the concentrate composition.
-
-0. Charge-conserving membrane back-diffusion (prerequisite)
-   --------------------------------------------------------
-   WaterTAP's ion mass-transfer term adds plain Fickian back-diffusion through each
-   membrane, D_m,j / L * (c_conc,j - c_dil,j), separately for every ion. When D_m,j
-   differs between ions this carries a net electric current that is not part of the
-   applied current (about 10% of it for the brackish test water), so the bulk channels
-   drift away from electroneutrality along the stack. Interface electroneutrality then
-   contradicts the bulk. In a real membrane the diffusion (membrane) potential drives a
-   migration flux that cancels the net diffusion current, and the membrane transport
-   numbers set how that flux is shared among ions:
-
-       N_j,mem = N_j,mem^Fick - (t_mem,j / z_j) * sum_k z_k N_k,mem^Fick
-
-   With ``electroneutral_membrane_diffusion=True`` (default) WaterTAP's ion
-   mass-transfer constraints are replaced by this zero-current form. For NaCl with
-   equal D_m for Na+ and Cl- the correction is zero, so the results match WaterTAP.
-
-0b. Concentrate-side diffusion-layer thickness
-   --------------------------------------------
-   WaterTAP's concentrate-side film thickness, F*D*c_conc/(i_lim,dil*(t_m - t)), equals
-   delta_dil * c_conc/c_dil. At high desalination ratios it exceeds the channel height
-   (the model becomes singular) and over-predicts concentrate-side polarization. With
-   ``concentrate_dl_thickness=ConcentrateDLThicknessMethod.hydrodynamic`` (default) it is
-   delta_conc = delta_dil * (Q_dil/Q_conc)**0.5, i.e. set by channel hydrodynamics.
-
-Membrane transport properties
------------------------------
-``set_fixed_operation`` fixes ``ion_trans_number_membrane`` and
-``solute_diffusivity_membrane`` for every ion from ``ION_PROPERTIES`` (literature data
-for standard homogeneous membranes, mainly Neosepta CMX/AMX, with estimates where no
-measurement was found; see the comment above ``ION_PROPERTIES``) via
-``calculate_membrane_transport_numbers``. With
-``estimate_membrane_transport_properties=True`` (default) they are recomputed from the
-actual inlet composition at initialization; set it to False to supply your own values.
-
-Ion-selective membranes
------------------------
-A membrane that prefers some counter-ions over others (monovalent-selective CEMs and
-AEMs, nitrate-selective AEMs, Li-selective CEMs) is described by the selectivity
-coefficients K_j of section 2, e.g. for a Li-selective CEM on a Li/Mg brine::
-
-    MultiCompEDUnit(..., membrane_selectivity={"cem": {"Mg_2+": 0.05}})
-
-or, from a measured permselectivity P_B^A = (J_A/c_A)/(J_B/c_B) at a reference
-solution (low current, well-mixed)::
-
-    m.fs.ed.fit_membrane_selectivity("cem", "Li_+", "Mg_2+", P=4.6,
-                                     conc_mol_m3={"Li_+": 50, "Mg_2+": 50, "Cl_-": 150})
-
-In the Donnan model P_B^A = (z_A Dbar_A K_A exp(-z_A y_D)) / (z_B Dbar_B K_B exp(-z_B y_D)),
-so K_A/K_B follows from P, the membrane diffusivities and the Donnan potential of the
-reference solution. Because y_D changes with concentration, the same K gives a different
-P at other concentrations (for a CEM, P_Mg/Li rises as the solution gets more dilute), so
-fit K at a solution close to the one modeled. With ``MembraneChargeModel.none`` K_j
-scales the permselectivity (``selectivity_ref``) used for the fixed transport numbers
-instead.
-
-Assumptions and limitations
----------------------------
-* The bulk feed should be charge balanced (e.g. ``MultiCompFeed(...,
-  reconcile_using_reaktoro=True)``). The interface model is built on an electroneutral
-  bulk; ``check_bulk_charge_balance`` warns at initialization when it is not.
-* pH: no speciation is done in the stack. Both outlets (``outlet_diluate``,
-  ``outlet_concentrate``) carry the feed pH. In reality removing HCO3- (but not
-  CO2) lowers the diluate pH slightly and raises the concentrate pH; this is small
-  below the limiting current.
-* Interface pH: the bulk pH of the feed (splitter) is used as the interface pH. Water
-  splitting near or above the limiting current is not modeled, so pH shifts caused by it
-  (e.g. Mg(OH)2 on the diluate side of the AEM) are not captured.
-* ``ion_specific_surfaces`` defaults to all four faces with the Donnan model and to the
-  concentrate-side faces otherwise. On the diluate side with *fixed* transport numbers
-  the film model can predict negative surface concentrations near the limiting current,
-  because a real membrane's transport numbers depend on concentration; with Donnan
-  transport numbers it instead limits the transport of a depleted ion to what film
-  diffusion can supply. Initialization uses a homotopy on the diluate-side film term
-  (see ``initialize_unit``).
-* Membrane-phase back-diffusion is neglected in the diffusion-layer flux balance. It is
-  still included in the WaterTAP channel mass balances.
-* Scaling is evaluated at the channel outlet (last finite-element node), where the
-  concentrate is most concentrated in co-current operation.
-"""
 import math
 from enum import StrEnum
 
@@ -229,11 +51,7 @@ from reaktoro_pse.reaktoro_block import ReaktoroBlock
 from reaktoro_enabled_watertap.unit_models.multi_comp_ph_splitter import (
     SplitterPhUnit,
 )
-from reaktoro_enabled_watertap.utils.reaktoro_utils import (
-    ReaktoroOptionsContainer,
-    ViablePrecipitants,
-    ViableReagents,
-)
+from reaktoro_enabled_watertap.utils.reaktoro_utils import ReaktoroOptionsContainer
 from reaktoro_enabled_watertap.utils.watertap_flowsheet_block import (
     WaterTapFlowsheetBlockData,
 )
@@ -248,21 +66,27 @@ MEM_SIGN = {"cem": 1, "aem": -1}
 
 
 class MembraneChargeModel(StrEnum):
-    """Model for the fixed charge of the ion exchange membranes"""
+    """
+    Model for the fixed charge of the ion exchange membranes
+    """
 
     donnan = "donnan"  # fixed-charge concentration in the membrane, Donnan equilibrium
     none = "none"  # no membrane charge model
 
 
 class MembraneTransportNumbers(StrEnum):
-    """Source of the membrane transport numbers in the mass-transfer and film equations"""
+    """
+    Source of the membrane transport numbers in the mass-transfer and film equations
+    """
 
     donnan = "donnan"  # local membrane-phase (Donnan) composition
     fixed = "fixed"  # fixed ion_trans_number_membrane
 
 
 class MembraneDiffusionBasis(StrEnum):
-    """Concentrations driving back-diffusion through the membrane"""
+    """
+    Concentrations driving back-diffusion through the membrane
+    """
 
     membrane = "membrane"  # membrane-phase gradient of every ion
     membrane_coion = "membrane_coion"  # membrane-phase gradient of co-ions only
@@ -270,35 +94,45 @@ class MembraneDiffusionBasis(StrEnum):
 
 
 class IonSpecificSurfaces(StrEnum):
-    """Membrane surfaces that use the ion-specific interface model"""
+    """
+    Membrane surfaces that use the ion-specific interface model
+    """
 
     concentrate = "concentrate"  # the two concentrate-side faces
     all = "all"  # all four faces
 
 
 class InterfaceConcentrationModel(StrEnum):
-    """Model for the solution composition at the membrane interfaces"""
+    """
+    Model for the solution composition at the membrane interfaces
+    """
 
     ion_specific = "ion_specific"  # per-ion film balance, diffusion-layer potential
     uniform = "uniform"  # WaterTAP's single polarization factor for all ions
 
 
 class InterfaceChargeBalance(StrEnum):
-    """Charge balance imposed at each membrane interface"""
+    """
+    Charge balance imposed at each membrane interface
+    """
 
     strict = "strict"  # sum_j z_j c_int,j = 0
     match_bulk = "match_bulk"  # interface keeps the bulk charge imbalance
 
 
 class ConcentrateDLThicknessMethod(StrEnum):
-    """Diffusion-layer thickness on the concentrate-side surfaces"""
+    """
+    Diffusion-layer thickness on the concentrate-side surfaces
+    """
 
     hydrodynamic = "hydrodynamic"  # delta_dil * (v_dil/v_conc)**0.5
     watertap = "watertap"  # WaterTAP's concentration-based expression
 
 
 def _optional_enum(enum_cls):
-    """ConfigValue domain: None (resolved at build) or a member/name of enum_cls"""
+    """
+    ConfigValue domain: None (resolved at build) or a member/name of config class
+    """
     in_enum = In(enum_cls)
 
     def domain(value):
@@ -308,15 +142,17 @@ def _optional_enum(enum_cls):
     return domain
 
 
-def _selectivity_dict(value):
-    """ConfigValue domain for membrane_selectivity: None, {mem: {ion: K}} or
-    {(mem, ion): K}; returns {(mem, ion): K} with mem in ("cem", "aem") and K > 0"""
-    if value is None:
+def _selectivity_dict(val):
+    """
+    ConfigValue domain for membrane_selectivity: None, {mem: {ion: K}} or
+    {(mem, ion): K}; returns {(mem, ion): K} with mem in ("cem", "aem") and K > 0
+    """
+    if val is None:
         return None
-    if not isinstance(value, dict):
+    if not isinstance(val, dict):
         raise ValueError("membrane_selectivity must be a dict")
     out = {}
-    for key, v in value.items():
+    for key, v in val.items():
         if isinstance(v, dict):
             out.update({(key, j): k for j, k in v.items()})
         elif isinstance(key, tuple) and len(key) == 2:
@@ -335,8 +171,8 @@ def _selectivity_dict(value):
 
 _selectivity_dict.domain_name = lambda: "None or dict {mem: {ion: K}}"
 
-# Ion and membrane data. Sources, table/page locations and derivations for every value
-# are in the parameter-source table (kurby/docs/ion_properties_sources.xlsx). Tags:
+# Default ion and membrane data.
+# Sources:
 #   CRC  CRC Handbook of Chemistry and Physics, "Ionic Conductivity and Diffusion at
 #        Infinite Dilution" (P. Vanysek): equivalent conductivity, aqueous diffusivity
 #   S19  Sarapulova et al., Membranes 9 (2019) 84, Table 4 (Neosepta CMX, gel phase)
@@ -344,14 +180,18 @@ _selectivity_dict.domain_name = lambda: "None or dict {mem: {ion: K}}"
 #   L20  Luo, Roghmans, Wessling, J. Membr. Sci. 597 (2020) 117645, Tables 3-4 (CMX)
 #   E25  Elozeiri et al., J. Membr. Sci. 718 (2025) 123636, Table 1
 #   M22  Mubita et al., Sep. Purif. Technol. 292 (2022) 120944, Tables 1-2 (AMX)
-# Units: molar mass g/mol; equivalent conductivity S cm2/eq (per equivalent, e.g.
-# 1/2 Mg2+); diffusion_coefficient 1e-9 m2/s (25 C, infinite dilution);
-# membrane_diffusion_coefficient 1e-10 m2/s (counter-ion in a standard homogeneous
-# CEM/AEM, used for both membranes); drag_factor = D_aq / D_m; electrical_mobility
-# 1e-8 m2/(V s) = |z| F D_aq / RT (Einstein relation, as in MCAS); selectivity_ref:
-# permselectivity relative to Na+ (cations) or Cl- (anions), (J_i/c_i)/(J_ref/c_ref),
-# used for the fixed (nominal) membrane transport numbers. "estimate" and
-# "placeholder" mark values without a direct measurement (see the source table).
+# Units:
+#   molar mass g/mol
+#   equivalent conductivity S cm2/eq (per equivalent)
+#   diffusion_coefficient 1e-9 m2/s (25 C, infinite dilution)
+#   membrane_diffusion_coefficient 1e-10 m2/s (counter-ion in a standard homogeneous
+#       CEM/AEM, used for both membranes)
+#   drag_factor = D_aq / D_m
+#   electrical_mobility 1e-8 m2/(V s) = |z| F D_aq / RT (Einstein relation, as in MCAS)
+#   selectivity_ref: permselectivity relative to Na+ (cations) or Cl- (anions), (J_i/c_i)/(J_ref/c_ref),
+#       used for the fixed (nominal) membrane transport numbers. "estimate" and
+#       "placeholder" mark values without a direct measurement.
+
 ION_PROPERTIES = {
     "Na_+": {
         "charge": 1,
@@ -573,53 +413,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             feed pE (splitter), both outlets keep it (no redox chemistry in the
             stack) and pass it downstream, and the scaling blocks use it as an input.
             Upstream and downstream units must also be built with track_pE=True.
-            """,
-        ),
-    )
-    CONFIG.declare(
-        "selected_reagents",
-        ConfigValue(
-            default=["CaO", "Na2CO3"],
-            description="List of reagents to add to reactor",
-            doc="""
-            This selects reagents from ViableReagents class and adds them to reactor. 
-            Default available reagents are CaO, and Na2CO3. 
-            To add additional reagents, pass initialized ViableReagent
-            object with registered new reagents into viable_reagents config option.
-            """,
-        ),
-    )
-
-    CONFIG.declare(
-        "viable_reagents",
-        ConfigValue(
-            default=None,
-            description="ViableReagents class that defines all possible reagents",
-            doc="""
-                Should be a ViableReagents class that contains all of the selected reagents
-            """,
-        ),
-    )
-    CONFIG.declare(
-        "selected_precipitants",
-        ConfigValue(
-            default=["Calcite"],
-            description="List of precipitants that should form in the reactor",
-            doc="""
-            This selects precipitants to form in reactor from Viableprecipitants class and adds them to reactor. 
-            Default available precipitants are Calcite, Gypsum, and Brucite.
-            To add additional precipitants, pass initialized Viableprecipitants
-            object with registered new precipitants into selected_precipitants config option.
-            """,
-        ),
-    )
-    CONFIG.declare(
-        "viable_precipitants",
-        ConfigValue(
-            default=None,
-            description="Viableprecipitants class that defines all possible precipitants that can form",
-            doc="""
-                Should be a Viableprecipitants class that defines information for all formed precipitants
             """,
         ),
     )
@@ -849,10 +642,6 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
     def build(self):
         super().build()
         self._resolve_config()
-        if self.config.viable_reagents is None:
-            self.config.viable_reagents = ViableReagents()
-        if self.config.viable_precipitants is None:
-            self.config.viable_precipitants = ViablePrecipitants()
 
         if self.config.add_splitter:
 
@@ -1316,9 +1105,7 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             initialize=4800,
             bounds=(0, None),
             units=pyunits.mol / pyunits.m**3,
-            doc="Magnitude of the fixed charge concentration per volume of membrane "
-            "water (CEM negative, AEM positive); fixed in set_fixed_operation "
-            "(4800 mol/m3 = 4.8 mol/L)",
+            doc="Magnitude of the fixed charge concentration per volume of membrane water (CEM negative, AEM positive)",
         )
 
         self.donnan_potential_dimensionless = Var(

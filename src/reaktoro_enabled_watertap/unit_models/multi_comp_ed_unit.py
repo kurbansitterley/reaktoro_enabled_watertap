@@ -63,6 +63,9 @@ CONC_SIDE = {"cem": "cathode_left", "aem": "anode_right"}
 DIL_SIDE = {"cem": "anode_right", "aem": "cathode_left"}
 # m in the film equation; also -sign of the fixed membrane charge
 MEM_SIGN = {"cem": 1, "aem": -1}
+# hardness components and their ions; hardness is reported as CaCO3
+HARDNESS_IONS = {"Ca": "Ca_2+", "Mg": "Mg_2+"}
+MW_CACO3 = 100.09  # g/mol
 
 
 class MembraneChargeModel(StrEnum):
@@ -396,9 +399,13 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         "add_hardness",
         ConfigValue(
             default=False,
-            description="Defines if to add Calcium and Magnesium hardness precipitate output",
+            domain=bool,
+            description="Add product and disposal hardness (mg/L as CaCO3)",
             doc="""
-            This will calculate Calcium (if present), Magnesium (if present) and Total hardness as CaCO3.
+            If True, adds ``hardness[stream, component]`` for the product (diluate
+            outlet) and disposal (concentrate outlet) streams: Ca and Mg hardness for
+            whichever of Ca_2+ and Mg_2+ are in the property package, and their Total,
+            all in mg/L as CaCO3. Does not need Reaktoro.
             """,
         ),
     )
@@ -770,6 +777,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             self.build_scaling_constraints()
             self.build_interface_composition()
             self.add_reaktoro_chemistry()
+        if self.config.add_hardness:
+            self.build_hardness()
 
         # reporting expressions; they use the membrane phase and back-diffusion above
         self.build_mass_transfer_diagnostics()
@@ -1797,6 +1806,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 iscale.constraint_scaling_transform(blk.eq_pE, 1)
         if self.find_component("interface_potential_dl") is not None:
             iscale.set_scaling_factor(self.interface_potential_dl, 1)
+        if self.config.add_hardness:
+            # a nominal 100 mg/L; initialize_hardness rescales from the values
+            for idx, var in self.hardness.items():
+                iscale.set_scaling_factor(var, 1e-2)
+                iscale.constraint_scaling_transform(self.eq_hardness[idx], 1e-2)
         if self.config.add_reaktoro_chemistry:
             for (mem, s), var in self.scaling_tendency.items():
                 sf = 1 / self.config.selected_scalants[s]
@@ -1874,6 +1888,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             # surface concentrations changed; update the membrane phase
             if self.config.membrane_charge_model == MembraneChargeModel.donnan:
                 self.initialize_membrane_phase()
+        if self.config.add_hardness:
+            self.initialize_hardness()
         if include_reaktoro:
             self.initialize_reaktoro()
 
@@ -1901,6 +1917,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         self.film_homotopy.set_value(0)
         self.initialize_sequence(include_reaktoro=False)
         self._ramp_film_homotopy(solver, homotopy_min_step)
+        if self.config.add_hardness:
+            self.initialize_hardness()
         self.initialize_reaktoro()
 
     def build_performance_metrics(self):
@@ -1974,6 +1992,57 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             doc="Salt removed from the diluate per cell-pair area (= average flux "
             "through each membrane), equivalents/(m2 h)",
         )
+
+    def build_hardness(self):
+        """
+        Product and disposal hardness (mg/L as CaCO3).
+
+        Each component is the ion's molar concentration at the outlet times the molar
+        mass of CaCO3 (one mole of Ca2+ or Mg2+ is one mole of CaCO3 equivalent);
+        Total is the sum of the components present.
+        """
+        unit = self.unit
+        ion_set = unit.config.property_package.ion_set
+        components = [k for k, j in HARDNESS_IONS.items() if j in ion_set]
+        if not components:
+            raise ConfigurationError(
+                "add_hardness=True needs Ca_2+ or Mg_2+ in the property package."
+            )
+        streams = {"product": unit.diluate, "disposal": unit.concentrate}
+        self.hardness_components = components + ["Total"]
+        self.hardness = Var(
+            list(streams),
+            self.hardness_components,
+            initialize=100,
+            bounds=(0, None),
+            units=pyunits.mg / pyunits.L,
+            doc="Hardness of the product and disposal streams (mg/L as CaCO3)",
+        )
+        mw = MW_CACO3 * pyunits.g / pyunits.mol
+
+        @self.Constraint(list(streams), self.hardness_components)
+        def eq_hardness(b, stream, k):
+            if k == "Total":
+                return b.hardness[stream, "Total"] == sum(
+                    b.hardness[stream, c] for c in components
+                )
+            props = streams[stream].properties[b._t0, b._x_out]
+            return b.hardness[stream, k] == pyunits.convert(
+                props.conc_mol_phase_comp["Liq", HARDNESS_IONS[k]] * mw,
+                to_units=pyunits.mg / pyunits.L,
+            )
+
+    def initialize_hardness(self):
+        """Compute hardness from the outlet concentrations and rescale it"""
+        for k in ["product", "disposal"]:
+            for c in self.hardness_components:
+                idx = (k, c)
+                calculate_variable_from_constraint(
+                    self.hardness[idx], self.eq_hardness[idx]
+                )
+                sf = 1 / max(value(self.hardness[idx]), 1)
+                iscale.set_scaling_factor(self.hardness[idx], sf)
+                iscale.constraint_scaling_transform(self.eq_hardness[idx], sf)
 
     def build_mass_transfer_diagnostics(self):
         """
@@ -2081,6 +2150,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 "Concentrate (brine) pH": unit.concentrate.pH,
             },
         }
+        if self.config.add_hardness:
+            for (stream, c), var in self.hardness.items():
+                state["ED operation"][
+                    f"{stream.capitalize()} {c} hardness (mg/L as CaCO3)"
+                ] = var
         if self.config.track_pE:
             state["ED operation"]["Feed pE"] = self._inlet_pE("diluate")
             state["ED operation"]["Diluate (product) pE"] = unit.diluate.pE

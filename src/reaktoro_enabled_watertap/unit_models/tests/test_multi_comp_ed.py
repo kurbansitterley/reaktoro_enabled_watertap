@@ -405,6 +405,39 @@ def test_ed_track_pE():
 
 @pytest.mark.core
 @pytest.mark.component
+def test_ed_hardness():
+    m = build_and_solve(add_hardness=True)
+    ed = m.fs.ed
+    ions = m.fs.properties.ion_set
+    expected = [c for c, j in [("Ca", "Ca_2+"), ("Mg", "Mg_2+")] if j in ions]
+    assert ed.hardness_components == expected + ["Total"]
+    t, xL = ed._t0, ed._x_out
+    feed = ed.unit.diluate.properties[t, ed.length_domain.first()]
+    for stream, cv in [("product", ed.unit.diluate), ("disposal", ed.unit.concentrate)]:
+        props = cv.properties[t, xL]
+        for c in expected:
+            j = "Ca_2+" if c == "Ca" else "Mg_2+"
+            # mol/m3 * 100.09 g/mol = mg/L as CaCO3
+            assert value(ed.hardness[stream, c]) == pytest.approx(
+                value(props.conc_mol_phase_comp["Liq", j]) * 100.09, rel=1e-6
+            )
+        assert value(ed.hardness[stream, "Total"]) == pytest.approx(
+            sum(value(ed.hardness[stream, c]) for c in expected), rel=1e-6
+        )
+    feed_total = sum(
+        value(feed.conc_mol_phase_comp["Liq", j]) * 100.09
+        for j in ["Ca_2+", "Mg_2+"]
+        if j in ions
+    )
+    assert value(ed.hardness["product", "Total"]) < feed_total
+    assert value(ed.hardness["disposal", "Total"]) > feed_total
+    state = ed.get_model_state_dict()["ED operation"]
+    assert "Product Total hardness (mg/L as CaCO3)" in state
+    assert "Disposal Total hardness (mg/L as CaCO3)" in state
+
+
+@pytest.mark.core
+@pytest.mark.component
 def test_ed_donnan_scaling():
     m = build_and_solve()  # default: Donnan membrane charge
     ed = m.fs.ed

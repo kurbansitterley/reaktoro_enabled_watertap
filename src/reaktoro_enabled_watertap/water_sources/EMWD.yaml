@@ -1,0 +1,111 @@
+solvent_list:
+  H2O:
+    molecular_weight (kg/mol): 18.01528e-3
+solute_list:
+# Water Quality taken from Table 2.1 
+# https://www.usbr.gov/research/dwpr/reportpdfs/report149.pdf; page 5
+# TDS = 2330 mg/L (estimated using Standard Methods 2540C)
+# Conductivity = 3476 uS/cm
+# Alkalinity = 537.5 mg/L as CaCO3
+# Hardness = 1300 mg/L
+  Na_+:
+    concentration (mg/L): 278.7
+    molecular_weight (kg/mol): 22.989769e-3
+    elemental charge: 1
+  K_+:
+    concentration (mg/L): 9.8
+    molecular_weight (kg/mol): 39.0983e-3
+    elemental charge: 1
+  Ca_2+:
+    concentration (mg/L): 331
+    molecular_weight (kg/mol): 40.078e-3
+    elemental charge: 2
+  Mg_2+:
+    # 284 mg/L in the source table is inconsistent with the reported hardness
+    # (1300 mg/L as CaCO3) and charge balance; 115 mg/L matches the hardness with Ca = 331
+    concentration (mg/L): 115
+    molecular_weight (kg/mol): 24.305e-3
+    elemental charge: 2
+  Mn_2+:
+    concentration (mg/L): 0.115 # ug/L in reference
+    molecular_weight (kg/mol): 54.938044e-3
+    elemental charge: 2
+  # Al_3+:
+  #   concentration (mg/L): 0.078 # ug/L in reference
+  #   molecular_weight (kg/mol): 26.9815385e-3
+  #   elemental charge: 3
+  # As_3+:
+  #   concentration (mg/L): 0.0075 # ug/L in reference
+  #   molecular_weight (kg/mol): 74.921595e-3
+  #   elemental charge: 3
+  # B_3+:
+  #   concentration (mg/L): 0.193
+  #   molecular_weight (kg/mol): 10.81e-3
+  #   elemental charge: 3
+  Fe_2+:
+  # NOTE : iron speciation is not specified, assuming Fe2+
+    concentration (mg/L): 0.387 # ug/L in reference
+    molecular_weight (kg/mol): 55.845e-3
+    elemental charge: 2
+  # F_-:
+  #   concentration (mg/L): 0.32
+  #   molecular_weight (kg/mol): 18.998403163e-3
+  #   elemental charge: -1
+  Cl_-:
+    concentration (mg/L): 565
+    molecular_weight (kg/mol): 35.453e-3
+    elemental charge: -1
+  SO4_2-:
+    concentration (mg/L): 580
+    molecular_weight (kg/mol): 96.06e-3
+    elemental charge: -2
+  HCO3_-:              
+    # NOTE: bicarbonate specified in mg/L (i.e., NOT as CaCO3)
+    # Concentration as mg/L CaCO3 = 543 (662 * 0.8202), ~all alkalinity is bicarbonate
+    concentration (mg/L): 662    
+    molecular_weight (kg/mol): 61.0168e-3
+    elemental charge: -1
+  CO2:
+    concentration (mg/L): 0
+    molecular_weight (kg/mol): 44.0095e-3
+    elemental charge: 0
+  # CO3_2-:
+  #   concentration (mg/L): 0
+  #   molecular_weight (kg/mol): 60.0089e-3
+  #   elemental charge: -2
+  Ba_2+:
+    concentration (mg/L): 0.129 # ug/L in reference
+    molecular_weight (kg/mol): 137.327e-3
+    elemental charge: 2
+  Sr_2+:
+    concentration (mg/L): 1.6 # ug/L in reference
+    molecular_weight (kg/mol): 87.62e-3
+    elemental charge: 2
+  # Zn_2+:
+  #   concentration (mg/L): 0.052 # ug/L in reference
+  #   molecular_weight (kg/mol): 65.38e-3
+  #   elemental charge: 2
+  SiO2:
+    # NOTE: SiO2 specified as "Silica" mg/L (i.e., NOT as Si)
+    # If data is SiO2, we need to convert to Si in mg/L and use MW of Si
+    # [Si] = [SiO2] x (28.0855 / 60.08)
+    # converted value is below
+    concentration (mg/L): 28.6
+    elemental charge: 0
+    molecular_weight (kg/mol): 28.0855e-3
+  # PO4_3-:
+    # NOTE: reported as "Total phosphate as P"
+    # [PO4] = [P] * (94.9714 / 30.973762)
+  #   concentration (mg/L): 0.6132
+  #   molecular_weight (kg/mol): 94.9714e-3
+  #   elemental charge: -3
+  # NO3_-:
+    # NOTE: reported as "Total nitrate as N"
+    # [NO3] = [N] * (62.0049 / 14.0067)
+  #   concentration (mg/L): 13.29
+  #   molecular_weight (kg/mol): 62.0049e-3 
+  #   elemental charge: -1
+  # NO2_- reported as below detection limit ("<0.01")
+pH: 6.1
+volumetric_flowrate: 381 # Assuming L/s
+# Conductivity: 0.3476 S/m # reported as 3476 uS/cm in reference

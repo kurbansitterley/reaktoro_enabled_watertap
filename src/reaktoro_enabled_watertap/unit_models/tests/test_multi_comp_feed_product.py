@@ -35,8 +35,10 @@ from watertap.property_models.multicomp_aq_sol_prop_pack import (
 from pyomo.environ import (
     TransformationFactory,
     units as pyunits,
+    value,
 )
 from idaes.core.util.model_statistics import degrees_of_freedom
+from idaes.core.util.exceptions import ConfigurationError
 
 import idaes.core.util.scaling as iscale
 
@@ -44,7 +46,7 @@ import idaes.core.util.scaling as iscale
 __author__ = "Alexander V. Dudchenko"
 
 
-def build_case(water, reconcile_using_reaktoro=False):
+def build_case(water, reconcile_using_reaktoro=False, **feed_options):
     mcas_props, feed_specs = get_source_water_data(f"{water}.yaml")
     m = ConcreteModel()
     m.fs = FlowsheetBlock()
@@ -57,6 +59,7 @@ def build_case(water, reconcile_using_reaktoro=False):
         default_property_package=m.fs.properties,
         reconcile_using_reaktoro=reconcile_using_reaktoro,
         **feed_specs,
+        **feed_options,
     )
     m.fs.feed.fix_and_scale()
     m.fs.feed.report()
@@ -207,3 +210,52 @@ def test_with_reaktoro_intialization_feed():
             )
             == results["Cl_-"]
         )
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_reaktoro_reconciliation_carbonate_species():
+    """EMWD lists CO2 at 0 mg/L; the reconciliation solves the dissolved CO2 that puts
+    the feed at its pH (6.1) without acid, so HCO3_- (the alkalinity) is kept"""
+    m = build_case("EMWD", True, reconcile_carbonate_species=True)
+    iscale.calculate_scaling_factors(m)
+    assert degrees_of_freedom(m) == 0
+    m.fs.feed.initialize()
+    assert degrees_of_freedom(m) == 0
+    feed = m.fs.feed.feed
+    props = feed.properties[0]
+    pkg = m.fs.properties
+    co2 = props.conc_mass_phase_comp["Liq", "CO2"]
+    assert co2.fixed
+    assert pytest.approx(value(feed.pH), 1e-6) == 6.1
+    # HCO3_- is not changed by the reconciliation
+    assert (
+        pytest.approx(value(props.conc_mass_phase_comp["Liq", "HCO3_-"]), 1e-6) == 0.662
+    )
+    assert pytest.approx(value(co2), 1e-3) == 0.7647879554946904  # kg/m3
+    assert (
+        pytest.approx(value(props.conc_mass_phase_comp["Liq", "Cl_-"]), 1e-3)
+        == 0.5490069823543476  # 0.565 given
+    )
+    # the alkalinity Reaktoro computes is the reported 537.5 mg/L as CaCO3 (within
+    # the 1-2% of a lab charge balance), not the ~40% left without CO2
+    assert pytest.approx(value(feed.alkalinity_as_CaCO3), rel=0.02) == 537.5
+    # the apparent (MCAS) composition is electroneutral
+    c = {
+        j: value(props.conc_mass_phase_comp["Liq", j] / pkg.mw_comp[j])
+        for j in pkg.ion_set
+    }
+    net = sum(value(pkg.charge_comp[j]) * c[j] for j in pkg.ion_set)
+    total = sum(abs(value(pkg.charge_comp[j])) * c[j] for j in pkg.ion_set)
+    assert abs(net / total) < 1e-6
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_reconcile_carbonate_species_config_errors():
+    # needs the Reaktoro reconciliation
+    with pytest.raises(ConfigurationError, match="reconcile_using_reaktoro"):
+        build_case("EMWD", False, reconcile_carbonate_species=True)
+    # needs CO2 in the property package
+    with pytest.raises(ConfigurationError, match="neutral solute 'CO2'"):
+        build_case("USDA_brackish", True, reconcile_carbonate_species=True)

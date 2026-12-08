@@ -1,4 +1,5 @@
 # from electrodialysis_1stack flowsheet in watertap
+# electrical_mobility = |z| F D / RT (Einstein relation, 298.15 K)
 volumetric_flowrate: 0.08726345999999996 # L/s
 pH: 7.2
 temperature: 298.15 # K
@@ -23,7 +24,7 @@ solute_list:
     diffusivity: 7.53e-10
     elemental charge: 2
     molecular_weight (kg/mol): 0.040078
-    electrical_mobility (m/(V*s)): 3.08e-8
+    electrical_mobility (m/(V*s)): 6.17e-8
   HCO3_-:
     concentration (mg/L): 74.03
     diffusivity: 1.18e-09
@@ -41,10 +42,10 @@ solute_list:
     diffusivity: 7.05e-10
     elemental charge: 2
     molecular_weight (kg/mol): 0.024305
-    electrical_mobility (m/(V*s)): 2.75e-8
+    electrical_mobility (m/(V*s)): 5.50e-8
   SO4_2-:
     concentration (mg/L): 1200.0
     diffusivity: 1.07e-09
     elemental charge: -2
     molecular_weight (kg/mol): 0.09606
-    electrical_mobility (m/(V*s)): 4.15e-8
+    electrical_mobility (m/(V*s)): 8.29e-8

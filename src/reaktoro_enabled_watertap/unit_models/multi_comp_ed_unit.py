@@ -123,13 +123,13 @@ class InterfaceChargeBalance(StrEnum):
     match_bulk = "match_bulk"  # interface keeps the bulk charge imbalance
 
 
-class ConcentrateDLThicknessMethod(StrEnum):
+class DLThicknessMethod(StrEnum):
     """
-    Diffusion-layer thickness on the concentrate-side surfaces
+    Diffusion-layer (Nernst film) thickness at the membrane surfaces
     """
 
-    hydrodynamic = "hydrodynamic"  # delta_dil * (v_dil/v_conc)**0.5
-    watertap = "watertap"  # WaterTAP's concentration-based expression
+    sherwood = "sherwood"  # one thickness per channel, d_h / Sh; i_lim from it
+    watertap = "watertap"  # WaterTAP's, back-calculated from the limiting current
 
 
 def _optional_enum(enum_cls):
@@ -466,8 +466,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             doc="""
             If True, WaterTAP's ion mass-transfer constraints are replaced by a version in
             which the net current of Fickian membrane back-diffusion is cancelled by
-            migration shared according to membrane transport numbers (see module
-            docstring). Keeps the bulk channels electroneutral.
+            migration shared according to membrane transport numbers:
+            J_j = J_fick,j - (t_m,j / z_j) * sum_k z_k J_fick,k, with
+            J_fick,j = D_m,j / L * (c_conc,j - c_dil,j). The diffusion potential that
+            drives this migration is implied, not solved for. Keeps the bulk channels
+            electroneutral.
             """,
         ),
     )
@@ -479,27 +482,36 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             description="Model for concentration at the membrane surfaces",
             doc="""
             InterfaceConcentrationModel.uniform: keep WaterTAP's single polarization factor for all ions.
-            InterfaceConcentrationModel.ion_specific: per-ion film balance plus a diffusion-layer potential
-            that enforces electroneutrality (see module docstring).
+            InterfaceConcentrationModel.ion_specific: per-ion linear film balance,
+            c_film,j = c_b,j +/- (eta * t_m,j - t_j) * i * delta / (z_j F D_j), corrected by a
+            diffusion-layer potential psi (dimensionless, F*dpsi/RT),
+            c_s,j = c_film,j * exp(-z_j psi), with psi set by electroneutrality at the
+            surface (sum_j z_j c_s,j = 0). t_j, D_j and c_b,j belong to the channel the
+            surface faces; see build_ion_specific_interface.
             """,
         ),
     )
     CONFIG.declare(
-        "concentrate_dl_thickness",
+        "dl_thickness_method",
         ConfigValue(
-            default=ConcentrateDLThicknessMethod.hydrodynamic,
-            domain=In(ConcentrateDLThicknessMethod),
-            description="Diffusion-layer thickness on the concentrate-side surfaces",
+            default=DLThicknessMethod.sherwood,
+            domain=In(DLThicknessMethod),
+            description="Diffusion-layer thickness at the membrane surfaces",
             doc="""
-            ConcentrateDLThicknessMethod.hydrodynamic: delta_conc = delta_dil(same membrane) *
-            (v_dil/v_conc)**0.5. The film thickness D/k_m is set by the channel
-            hydrodynamics (k_m ~ v**0.5, as in the Empirical limiting-current
-            correlation and Sh ~ Re**0.5), not by concentration.
-            ConcentrateDLThicknessMethod.watertap: WaterTAP's expression, F*D*c_conc/(i_lim*(t_m - t)), which uses
-            the concentrate concentration with the *diluate* limiting current, i.e.
-            delta_conc = delta_dil * c_conc/c_dil. At high desalination ratios this
-            exceeds the channel height (the bulk-resistance term turns negative and the
-            model becomes singular) and over-predicts concentrate-side polarization.
+            DLThicknessMethod.sherwood: one film thickness per channel, used on both
+            of its membrane faces, from a spacer-channel mass-transfer correlation:
+            delta = d_h / Sh, Sh = A * Re**b * Sc**(1/3), with Re and Sc of the
+            channel at each node (A = ``sherwood_coeff``, default 0.29; b =
+            ``sherwood_re_exponent``, default 0.5; both fixed variables that can be
+            refit). The limiting current density follows from the diluate film
+            (build_dl_thickness); WaterTAP's limiting-current equation, and so the
+            ``limiting_current_density_method`` option, is not used.
+            DLThicknessMethod.watertap: WaterTAP's expressions, which back-calculate
+            the thickness from the limiting current and the nominal transport
+            numbers. They give different thicknesses on the CEM and AEM faces of a
+            channel, drift with the composition along the stack, and on the
+            concentrate side scale with c_conc/c_dil, which can exceed the channel
+            height (the bulk-resistance term turns negative).
             """,
         ),
     )
@@ -603,7 +615,9 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             doc="""
             {"cem": {ion: K}, "aem": {ion: K}} (or {(mem, ion): K}); ions not given
             have K = 1 (ideal Donnan partition). K_j multiplies the Donnan partition
-            of ion j into the membrane (section 2 of the module docstring), so the
+            of ion j into the membrane, c_m,j = K_j * c_s,j * exp(-z_j phi_D), with the
+            Donnan potential phi_D (dimensionless) set by membrane electroneutrality
+            with the fixed charge (see build_membrane_phase), so the
             membrane prefers ions with larger K_j; only ratios within a membrane
             matter. With MembraneChargeModel.none it multiplies selectivity_ref in the
             fixed transport numbers. The values fix membrane_selectivity_coefficient
@@ -682,8 +696,10 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 )
 
         self.unit = Electrodialysis1D(**self.get_ed_config())
+        # with the Sherwood film thickness i_lim follows from the film (build_dl_thickness)
         if (
-            self.unit.config.limiting_current_density_method
+            self.config.dl_thickness_method == DLThicknessMethod.watertap
+            and self.unit.config.limiting_current_density_method
             == LimitingCurrentDensityMethod.Empirical
         ):
             self.build_empirical_limiting_current()
@@ -755,11 +771,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         # _membrane_trans_number / _membrane_diffusion_conc
         if self.config.membrane_charge_model == MembraneChargeModel.donnan:
             self.build_membrane_phase()
-        if (
-            self.config.concentrate_dl_thickness
-            == ConcentrateDLThicknessMethod.hydrodynamic
-        ):
-            self.build_concentrate_dl_thickness()
+        if self.config.dl_thickness_method == DLThicknessMethod.sherwood:
+            self.build_dl_thickness()
         if self.config.electroneutral_membrane_diffusion:
             self.build_electroneutral_mass_transfer()
         if (
@@ -848,9 +861,11 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         # the actual inlet at initialization if estimate_membrane_transport_properties
         self.calculate_membrane_transport_numbers()
         # neutral solutes (e.g. silica) are not carried by current; their membrane
-        # diffusivity is unknown for most membranes, so default to no transport
+        # diffusivity is unknown for most membranes, so default to no transport.
+        # WaterTAP bounds the variable at (1e-16, 1e-6); lower the bound so 0 is valid.
         for (mem, j), dvar in self.unit.solute_diffusivity_membrane.items():
             if j not in self.unit.ion_set and not dvar.fixed:
+                dvar.setlb(0)
                 dvar.fix(0)
 
     def get_inlet_conc_ppm(self):
@@ -1342,48 +1357,194 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
 
         unit.eq_current_dens_lim_x.deactivate()
 
-    def build_concentrate_dl_thickness(self):
+    def build_dl_thickness(self):
+        """
+        Film thickness from a spacer-channel Sherwood correlation, one per channel
+        and node, on both membrane faces of the channel:
+
+            delta = d_h / Sh,   Sh = A * Re**b * Sc**(1/3),
+            Re = rho v d_h / mu,   Sc = mu / (rho D)
+
+        v is the channel velocity at the node, d_h the stack's hydraulic diameter
+        (WaterTAP's ``hydraulic_diameter`` if it is built, else the conventional
+        2 h W eps / (h + W)), and D the molar-weighted harmonic mean of the ion
+        diffusivities, which is the salt (ambipolar) diffusivity for a single
+        electrolyte. A = ``sherwood_coeff`` (0.29) and b = ``sherwood_re_exponent``
+        (0.5), the spacer-channel correlation WaterTAP uses for its Theoretical
+        limiting current; both are fixed and can be refit.
+
+        The limiting current density is that of an ideal CEM with the diluate film:
+
+            i_lim = F D sum_cations z_j c_j / (delta_dil (1 - sum_cations t_j))
+
+        It replaces WaterTAP's limiting-current equation. With the ion-specific
+        interface model it is only used for reporting (i/i_lim), the osmotic term
+        of WaterTAP's water transport, and surfaces that keep the uniform
+        polarization.
+        """
         unit = self.unit
         time = unit.flowsheet().time
+        ions = unit.config.property_package.ion_set
+        self.channel_set = Set(initialize=["diluate", "concentrate"], ordered=True)
+        velocity = {
+            "diluate": unit.velocity_diluate,
+            "concentrate": unit.velocity_concentrate,
+        }
 
-        @self.Constraint(unit.membrane_set, time, self.length_domain)
-        def eq_dl_thickness_concentrate(b, mem, t, x):
-            """Concentrate-side film thickness from the diluate-side one (same
-            membrane) and the channel velocity ratio, k_m ~ v**0.5"""
-            q_dil = unit.diluate.properties[t, x].flow_vol_phase["Liq"]
-            q_conc = unit.concentrate.properties[t, x].flow_vol_phase["Liq"]
+        self.sherwood_coeff = Var(
+            initialize=0.29,
+            bounds=(0, None),
+            units=pyunits.dimensionless,
+            doc="Coefficient A of the film correlation Sh = A Re**b Sc**(1/3)",
+        )
+        self.sherwood_re_exponent = Var(
+            initialize=0.5,
+            bounds=(0, 2),
+            units=pyunits.dimensionless,
+            doc="Reynolds exponent b of the film correlation Sh = A Re**b Sc**(1/3)",
+        )
+        self.sherwood_coeff.fix()
+        self.sherwood_re_exponent.fix()
+
+        if unit.find_component("hydraulic_diameter") is not None:
+            add_object_reference(self, "hydraulic_diameter", unit.hydraulic_diameter)
+        else:
+            self.hydraulic_diameter = Expression(
+                expr=2
+                * unit.channel_height
+                * unit.cell_width
+                * unit.spacer_porosity
+                / (unit.channel_height + unit.cell_width),
+                doc="Hydraulic diameter of a channel, 2 h W eps / (h + W)",
+            )
+
+        @self.Expression(self.channel_set, time, self.length_domain)
+        def channel_diffusivity(b, ch, t, x):
+            """Molar-weighted harmonic mean ion diffusivity (salt diffusivity of a
+            single electrolyte)"""
+            props = getattr(unit, ch).properties[t, x]
+            return sum(props.conc_mol_phase_comp["Liq", j] for j in ions) / sum(
+                props.conc_mol_phase_comp["Liq", j] / props.diffus_phase_comp["Liq", j]
+                for j in ions
+            )
+
+        @self.Expression(self.channel_set, time, self.length_domain)
+        def channel_reynolds(b, ch, t, x):
+            props = getattr(unit, ch).properties[t, x]
             return (
-                unit.dl_thickness_x[mem, CONC_SIDE[mem], t, x]
-                == unit.dl_thickness_x[mem, DIL_SIDE[mem], t, x]
-                * (q_dil / q_conc) ** 0.5
+                props.dens_mass_phase["Liq"]
+                * velocity[ch][t, x]
+                * b.hydraulic_diameter
+                / props.visc_d_phase["Liq"]
             )
 
-        self.eq_dl_thickness_concentrate.deactivate()
+        @self.Expression(self.channel_set, time, self.length_domain)
+        def channel_schmidt(b, ch, t, x):
+            props = getattr(unit, ch).properties[t, x]
+            return props.visc_d_phase["Liq"] / (
+                props.dens_mass_phase["Liq"] * b.channel_diffusivity[ch, t, x]
+            )
 
-    def activate_concentrate_dl_thickness(self):
+        @self.Expression(self.channel_set, time, self.length_domain)
+        def channel_sherwood(b, ch, t, x):
+            return (
+                b.sherwood_coeff
+                * b.channel_reynolds[ch, t, x] ** b.sherwood_re_exponent
+                * b.channel_schmidt[ch, t, x] ** (1 / 3)
+            )
+
+        @self.Constraint(
+            unit.membrane_set, unit.electrode_side_set, time, self.length_domain
+        )
+        def eq_dl_thickness_sherwood(b, mem, side, t, x):
+            ch = self._channel(mem, side)
+            return (
+                unit.dl_thickness_x[mem, side, t, x]
+                == b.hydraulic_diameter / b.channel_sherwood[ch, t, x]
+            )
+
+        @self.Constraint(time, self.length_domain)
+        def eq_current_dens_lim_x_sherwood(b, t, x):
+            props = unit.diluate.properties[t, x]
+            t_cations = sum(
+                props.trans_num_phase_comp["Liq", j] for j in unit.cation_set
+            )
+            return unit.current_dens_lim_x[t, x] == self._F * b.channel_diffusivity[
+                "diluate", t, x
+            ] * sum(
+                self._z(j) * props.conc_mol_phase_comp["Liq", j]
+                for j in unit.cation_set
+            ) / (
+                unit.dl_thickness_x["cem", DIL_SIDE["cem"], t, x] * (1 - t_cations)
+            )
+
+        # WaterTAP's equations stay active through its own initialization;
+        # activate_dl_thickness() swaps them out
+        self.eq_dl_thickness_sherwood.deactivate()
+        self.eq_current_dens_lim_x_sherwood.deactivate()
+
+    def activate_dl_thickness(self):
         """
-        Swap WaterTAP's concentrate-side dl_thickness equations for the hydrodynamic one
+        Swap WaterTAP's film-thickness and limiting-current equations for the
+        Sherwood film (build_dl_thickness)
         """
         unit = self.unit
-        for (mem, t, x), con in self.eq_dl_thickness_concentrate.items():
-            wt = unit.eq_dl_thickness[mem, CONC_SIDE[mem], t, x]
-            wt.deactivate()
+        for (mem, side, t, x), con in self.eq_dl_thickness_sherwood.items():
+            unit.eq_dl_thickness[mem, side, t, x].deactivate()
             con.activate()
-            sf = iscale.get_scaling_factor(
-                unit.dl_thickness_x[mem, DIL_SIDE[mem], t, x]
-            )
-            if sf is None:
-                sf = 1 / max(value(unit.dl_thickness_x[mem, DIL_SIDE[mem], t, x]), 1e-8)
+            var = unit.dl_thickness_x[mem, side, t, x]
+            calculate_variable_from_constraint(var, con)
+            sf = 1 / max(value(var), 1e-8)
+            iscale.set_scaling_factor(var, sf)
             iscale.constraint_scaling_transform(con, sf)
-            calculate_variable_from_constraint(
-                unit.dl_thickness_x[mem, CONC_SIDE[mem], t, x], con
-            )
-
-    def deactivate_concentrate_dl_thickness(self):
-        unit = self.unit
-        for (mem, t, x), con in self.eq_dl_thickness_concentrate.items():
-            unit.eq_dl_thickness[mem, CONC_SIDE[mem], t, x].activate()
+        for con in self._watertap_limiting_current_constraints():
             con.deactivate()
+        for (t, x), con in self.eq_current_dens_lim_x_sherwood.items():
+            con.activate()
+            var = unit.current_dens_lim_x[t, x]
+            calculate_variable_from_constraint(var, con)
+            sf = 1 / max(value(var), 1e-6)
+            iscale.set_scaling_factor(var, sf)
+            iscale.constraint_scaling_transform(con, sf)
+        self.check_dl_thickness()
+
+    def deactivate_dl_thickness(self):
+        """Revert to WaterTAP's film-thickness and limiting-current equations"""
+        unit = self.unit
+        for (mem, side, t, x), con in self.eq_dl_thickness_sherwood.items():
+            unit.eq_dl_thickness[mem, side, t, x].activate()
+            con.deactivate()
+        for con in self._watertap_limiting_current_constraints():
+            con.activate()
+        self.eq_current_dens_lim_x_sherwood.deactivate()
+
+    def check_dl_thickness(self):
+        """
+        Warn where the two films of a channel add up to more than the channel
+        height; the correlation is then outside its range (developing boundary
+        layers) and WaterTAP's bulk-resistance term (h - 2 delta) turns negative.
+        Returns the largest (film sum / channel height).
+        """
+        unit = self.unit
+        h = value(unit.channel_height)
+        worst = 0.0
+        for t in unit.flowsheet().time:
+            for x in self.length_domain:
+                for faces in (
+                    [(m, CONC_SIDE[m]) for m in unit.membrane_set],
+                    [(m, DIL_SIDE[m]) for m in unit.membrane_set],
+                ):
+                    total = sum(
+                        value(unit.dl_thickness_x[m, s, t, x]) for m, s in faces
+                    )
+                    worst = max(worst, total / h)
+        if worst >= 1:
+            _log.warning(
+                f"The diffusion layers of a channel add up to {worst:.2f} times the "
+                "channel height; the film correlation is out of range (channel "
+                "velocity too low)."
+            )
+        return worst
 
     def build_electroneutral_mass_transfer(self):
         unit = self.unit
@@ -1492,18 +1653,13 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
             """Linear film-model surface concentration before the electroneutrality correction"""
             s = 1 if side == CONC_SIDE[mem] else -1
             lam = 1 if side == CONC_SIDE[mem] else b.film_homotopy
-            dil = unit.diluate.properties[t, x]
-            return self._bulk_props(mem, side, t, x).conc_mol_phase_comp[
-                "Liq", j
-            ] + lam * s * MEM_SIGN[mem] * (
+            # solution properties of the channel this surface faces
+            props = self._bulk_props(mem, side, t, x)
+            return props.conc_mol_phase_comp["Liq", j] + lam * s * MEM_SIGN[mem] * (
                 unit.current_utilization * self._membrane_trans_number(mem, t, x, j)
-                - dil.trans_num_phase_comp["Liq", j]
-            ) * unit.current_density_x[
-                t, x
-            ] * unit.dl_thickness_x[
-                mem, side, t, x
-            ] / (
-                self._z(j) * self._F * dil.diffus_phase_comp["Liq", j]
+                - props.trans_num_phase_comp["Liq", j]
+            ) * unit.current_density_x[t, x] * unit.dl_thickness_x[mem, side, t, x] / (
+                self._z(j) * self._F * props.diffus_phase_comp["Liq", j]
             )
 
         @self.Expression(self.interface_surface_set, time, self.length_domain, ions)
@@ -1889,11 +2045,8 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         self._scale_empirical_limiting_current()
         self._warm_start_stack()
         self.unit.initialize()
-        if (
-            self.config.concentrate_dl_thickness
-            == ConcentrateDLThicknessMethod.hydrodynamic
-        ):
-            self.activate_concentrate_dl_thickness()
+        if self.config.dl_thickness_method == DLThicknessMethod.sherwood:
+            self.activate_dl_thickness()
         self.rescale_unit_variables()
         self.check_bulk_charge_balance()
         if self.config.membrane_charge_model == MembraneChargeModel.donnan:
@@ -2161,6 +2314,12 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 ),
                 "Outlet current density": unit.current_density_x[t0, xL],
                 "Outlet limiting current density": unit.current_dens_lim_x[t0, xL],
+                "Outlet diluate film thickness (CEM face)": unit.dl_thickness_x[
+                    "cem", DIL_SIDE["cem"], t0, xL
+                ],
+                "Outlet concentrate film thickness (CEM face)": unit.dl_thickness_x[
+                    "cem", CONC_SIDE["cem"], t0, xL
+                ],
                 "Product salinity": self.product_salinity,
                 "Disposal salinity": self.disposal_salinity,
                 "Total membrane area (CEM + AEM)": self.membrane_area,
@@ -2312,9 +2471,18 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
         """
         State block of the channel adjacent to a membrane surface
         """
-        if side == CONC_SIDE[mem]:
-            return self.unit.concentrate.properties[t, x]
-        return self.unit.diluate.properties[t, x]
+        return getattr(self.unit, self._channel(mem, side)).properties[t, x]
+
+    def _channel(self, mem, side):
+        """Channel ("diluate" or "concentrate") a membrane surface faces"""
+        return "concentrate" if side == CONC_SIDE[mem] else "diluate"
+
+    def _watertap_limiting_current_constraints(self):
+        """WaterTAP's limiting-current equations (or the adjustable Empirical one)"""
+        unit = self.unit
+        adjustable = unit.find_component("eq_current_dens_lim_x_adjustable")
+        con = adjustable if adjustable is not None else unit.eq_current_dens_lim_x
+        return list(con.values())
 
     def _is_counter_ion(self, mem, j):
         return math.copysign(1, value(self._z(j))) == MEM_SIGN[mem]

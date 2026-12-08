@@ -39,7 +39,7 @@ from reaktoro_enabled_watertap.unit_models.multi_comp_ed_unit import (
     DIL_SIDE,
     ION_PROPERTIES,
     MEM_SIGN,
-    ConcentrateDLThicknessMethod,
+    DLThicknessMethod,
     InterfaceChargeBalance,
     InterfaceConcentrationModel,
     IonSpecificSurfaces,
@@ -145,7 +145,7 @@ def test_ed_config_defaults(charge_model, surfaces, t_numbers, basis):
     )
     cfg = m.fs.ed.config
     assert cfg.membrane_charge_model is charge_model
-    assert cfg.concentrate_dl_thickness is ConcentrateDLThicknessMethod.hydrodynamic
+    assert cfg.dl_thickness_method is DLThicknessMethod.sherwood
     assert cfg.interface_concentration_model is InterfaceConcentrationModel.ion_specific
     assert cfg.interface_charge_balance is InterfaceChargeBalance.strict
     assert cfg.ion_specific_surfaces == surfaces
@@ -162,19 +162,23 @@ def test_ed_config_defaults(charge_model, surfaces, t_numbers, basis):
         assert m.fs.ed.unit.solute_diffusivity_membrane[mem, j].fixed
         if not m.fs.ed._is_counter_ion(mem, j):
             assert value(v) == 0
+    # fixed values must sit inside the variable bounds (neutral solutes are fixed at 0)
+    for dvar in m.fs.ed.unit.solute_diffusivity_membrane.values():
+        assert dvar.fixed
+        assert dvar.lb is None or value(dvar) >= dvar.lb
 
-    # default Empirical limiting current uses adjustable (fixed) coefficients
-    unit = m.fs.ed.unit
-    assert (
-        unit.config.limiting_current_density_method
-        == LimitingCurrentDensityMethod.Empirical
-    )
-    assert not any(c.active for c in unit.eq_current_dens_lim_x.values())
-    assert all(c.active for c in unit.eq_current_dens_lim_x_adjustable.values())
-    assert unit.limiting_current_coeff.fixed
-    assert value(unit.limiting_current_coeff) == 25
-    assert unit.limiting_current_velocity_exponent.fixed
-    assert value(unit.limiting_current_velocity_exponent) == 0.5
+    # Sherwood film thickness (default): fixed, adjustable correlation coefficients;
+    # i_lim follows from the film, so the Empirical coefficients are not built.
+    # WaterTAP's equations stay active until initialization swaps them out.
+    ed, unit = m.fs.ed, m.fs.ed.unit
+    assert ed.sherwood_coeff.fixed
+    assert value(ed.sherwood_coeff) == 0.29
+    assert ed.sherwood_re_exponent.fixed
+    assert value(ed.sherwood_re_exponent) == 0.5
+    assert unit.find_component("limiting_current_coeff") is None
+    assert not any(c.active for c in ed.eq_dl_thickness_sherwood.values())
+    assert not any(c.active for c in ed.eq_current_dens_lim_x_sherwood.values())
+    assert all(c.active for c in unit.eq_current_dens_lim_x.values())
 
 
 @pytest.mark.core
@@ -187,20 +191,36 @@ def test_ed_config_enum_names():
         add_reaktoro_chemistry=False,
         membrane_charge_model="none",
         ion_specific_surfaces="all",
-        concentrate_dl_thickness="watertap",
+        dl_thickness_method="watertap",
         interface_concentration_model="uniform",
         interface_charge_balance="match_bulk",
     )
     cfg = m.fs.ed.config
     assert cfg.membrane_charge_model is MembraneChargeModel.none
     assert cfg.ion_specific_surfaces is IonSpecificSurfaces.all
-    assert cfg.concentrate_dl_thickness is ConcentrateDLThicknessMethod.watertap
+    assert cfg.dl_thickness_method is DLThicknessMethod.watertap
     assert cfg.interface_concentration_model is InterfaceConcentrationModel.uniform
     assert cfg.interface_charge_balance is InterfaceChargeBalance.match_bulk
     assert cfg.membrane_transport_numbers is MembraneTransportNumbers.fixed
     assert cfg.membrane_diffusion_basis is MembraneDiffusionBasis.solution
     assert cfg.membrane_charge_model == "none"
     assert cfg.ion_specific_surfaces == "all"
+
+    # WaterTAP film thickness: the default Empirical limiting current uses
+    # adjustable (fixed) coefficients
+    unit = m.fs.ed.unit
+    assert m.fs.ed.find_component("eq_dl_thickness_sherwood") is None
+    assert (
+        unit.config.limiting_current_density_method
+        == LimitingCurrentDensityMethod.Empirical
+    )
+    assert not any(c.active for c in unit.eq_current_dens_lim_x.values())
+    assert all(c.active for c in unit.eq_current_dens_lim_x_adjustable.values())
+    m.fs.ed.set_fixed_operation()
+    assert unit.limiting_current_coeff.fixed
+    assert value(unit.limiting_current_coeff) == 25
+    assert unit.limiting_current_velocity_exponent.fixed
+    assert value(unit.limiting_current_velocity_exponent) == 0.5
 
 
 @pytest.mark.core
@@ -260,17 +280,22 @@ def test_ed_interface_scaling():
             for j in unit.ion_set
         ) == pytest.approx(0, abs=1e-8)
 
-    # concentrate-side film thickness follows the channel hydrodynamics (k_m ~ v**0.5),
-    # not the concentrate/diluate concentration ratio
-    q_ratio = value(
-        unit.diluate.properties[t, xL].flow_vol_phase["Liq"]
-        / unit.concentrate.properties[t, xL].flow_vol_phase["Liq"]
-    )
-    for mem in unit.membrane_set:
-        d_conc = value(unit.dl_thickness_x[mem, CONC_SIDE[mem], t, xL])
-        d_dil = value(unit.dl_thickness_x[mem, DIL_SIDE[mem], t, xL])
-        assert d_conc == pytest.approx(d_dil * q_ratio**0.5, rel=1e-6)
-        assert d_conc < 0.5 * value(unit.channel_height)
+    # Sherwood film thickness: one value per channel on both of its faces, d_h / Sh,
+    # and the two films of a channel fit inside it
+    h = value(unit.channel_height)
+    for x in ed.length_domain:
+        for ch, side in [("diluate", DIL_SIDE), ("concentrate", CONC_SIDE)]:
+            d = {
+                mem: value(unit.dl_thickness_x[mem, side[mem], t, x])
+                for mem in unit.membrane_set
+            }
+            assert d["cem"] == pytest.approx(d["aem"], rel=1e-8)
+            assert d["cem"] == pytest.approx(
+                value(ed.hydraulic_diameter / ed.channel_sherwood[ch, t, x]),
+                rel=1e-6,
+            )
+            assert 2 * d["cem"] < h
+    assert ed.check_dl_thickness() < 1
 
     # Divalent counter-ions polarize more than the WaterTAP uniform factor
     uniform = value(1 + unit.current_density_x[t, xL] / unit.current_dens_lim_x[t, xL])

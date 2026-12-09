@@ -19,7 +19,7 @@ from pyomo.environ import (
     value,
 )
 from idaes.core import FlowsheetBlock
-from idaes.core.util.exceptions import ConfigurationError
+from idaes.core.util.exceptions import ConfigurationError, InitializationError
 from idaes.core.util.model_statistics import degrees_of_freedom
 import idaes.core.util.scaling as iscale
 
@@ -59,8 +59,22 @@ from reaktoro_enabled_watertap.water_sources.source_water_importer import (
 wt_solver = get_solver()
 
 
-def build_case_ed(water="ed_test", reconcile_using_reaktoro=False, pE=None):
+def build_case_ed(
+    water="ed_test", reconcile_using_reaktoro=False, pE=None, **feed_options
+):
     mcas_props, feed_specs = get_source_water_data(f"{water}.yaml")
+    feed_specs.update(feed_options)
+    # bulk diffusivity and mobility, which the stack needs, from ION_PROPERTIES for
+    # ions the water file does not give them for (e.g. EMWD)
+    for j in mcas_props["solute_list"]:
+        if j in ION_PROPERTIES:
+            props = ION_PROPERTIES[j]
+            mcas_props["diffusivity_data"].setdefault(
+                ("Liq", j), props["diffusion_coefficient"] * 1e-9
+            )
+            mcas_props["elec_mobility_data"].setdefault(
+                ("Liq", j), props["electrical_mobility"] * 1e-8
+            )
     m = ConcreteModel()
     m.fs = FlowsheetBlock()
 
@@ -80,7 +94,7 @@ def build_case_ed(water="ed_test", reconcile_using_reaktoro=False, pE=None):
     return m
 
 
-def build_and_solve(voltage=6, **unit_kwargs):
+def build_and_solve(voltage=6, water="ed_test", feed_options=None, **unit_kwargs):
     # expected values in these tests were validated with WaterTAP's InitialValue
     # limiting current (500 A/m2 at the inlet); the unit default is Empirical
     unit_kwargs.setdefault(
@@ -88,7 +102,12 @@ def build_and_solve(voltage=6, **unit_kwargs):
         {"limiting_current_density_method": LimitingCurrentDensityMethod.InitialValue},
     )
     track_pE = unit_kwargs.get("track_pE", False)
-    m = build_case_ed(reconcile_using_reaktoro=True, pE=4 if track_pE else None)
+    m = build_case_ed(
+        water,
+        reconcile_using_reaktoro=True,
+        pE=4 if track_pE else None,
+        **(feed_options or {}),
+    )
     m.fs.ed = MultiCompEDUnit(default_property_package=m.fs.properties, **unit_kwargs)
     m.fs.product = MultiCompProduct(
         default_property_package=m.fs.properties, track_pE=track_pE
@@ -250,6 +269,89 @@ def test_ed_config_errors(options):
             add_reaktoro_chemistry=False,
             **options,
         )
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_ed_mobility_check():
+    # ed_test.yaml mobilities follow |z| F D / RT within the spread of the data
+    m = build_case_ed()
+    m.fs.ed = MultiCompEDUnit(
+        default_property_package=m.fs.properties, add_reaktoro_chemistry=False
+    )
+    dev = m.fs.ed.check_mobility_data()
+    assert set(dev) == set(m.fs.properties.ion_set)
+    assert max(abs(d) for d in dev.values()) < 0.1
+    # divalent mobilities given as F D / RT (half the Einstein value) are flagged
+    for j in ("Ca_2+", "Mg_2+", "SO4_2-"):
+        m.fs.properties.config.elec_mobility_data["Liq", j] /= 2
+    dev = m.fs.ed.check_mobility_data()
+    for j in ("Ca_2+", "Mg_2+", "SO4_2-"):
+        assert dev[j] == pytest.approx(-0.5, abs=0.05)
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_ed_charge_balance_check():
+    m = build_case_ed()
+    m.fs.ed = MultiCompEDUnit(
+        default_property_package=m.fs.properties, add_reaktoro_chemistry=False
+    )
+    ed = m.fs.ed
+    props = ed.unit.diluate.properties[0, ed.length_domain.first()]
+    conc = {"Na_+": 10, "Cl_-": 10, "Ca_2+": 1, "SO4_2-": 1}
+    for j in ed.unit.ion_set:
+        props.conc_mol_phase_comp["Liq", j].set_value(conc.get(j, 0))
+    assert ed.check_bulk_charge_balance() == pytest.approx(0, abs=1e-12)
+    # 1 meq/L excess anion in 25 meq/L: 4% > 1% tolerance
+    props.conc_mol_phase_comp["Liq", "Cl_-"].set_value(11)
+    with pytest.raises(InitializationError, match="charge imbalance"):
+        ed.check_bulk_charge_balance()
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_ed_scaling_nodes_config():
+    # scaling at the inlet and outlet: one Reaktoro block per membrane and node;
+    # the outlet names refer to the node-indexed components
+    m = build_case_ed()
+    m.fs.ed = MultiCompEDUnit(
+        default_property_package=m.fs.properties, scaling_nodes="inlet_outlet"
+    )
+    ed = m.fs.ed
+    x0, xL = ed.length_domain.first(), ed.length_domain.last()
+    assert list(ed.scaling_node_set) == [x0, xL]
+    assert len(ed.scaling_blocks_x) == 4
+    assert ed.scaling_blocks["cem"] is ed.scaling_blocks_x["cem", xL]
+    assert (
+        ed.scaling_tendency["cem", "Calcite"]
+        is ed.scaling_tendency_x["cem", xL, "Calcite"]
+    )
+    assert (
+        ed.interface_flow_mol_phase_comp["cem", "Liq", "Ca_2+"]
+        is ed.interface_flow_mol_phase_comp_x["cem", xL, "Liq", "Ca_2+"]
+    )
+
+    # default: outlet only
+    m = build_case_ed()
+    m.fs.ed = MultiCompEDUnit(default_property_package=m.fs.properties)
+    assert list(m.fs.ed.scaling_node_set) == [m.fs.ed.length_domain.last()]
+
+    # positions move to the nearest node; the outlet is always included
+    m = build_case_ed()
+    m.fs.ed = MultiCompEDUnit(
+        default_property_package=m.fs.properties, scaling_nodes=[0.0, 0.52]
+    )
+    xs = list(m.fs.ed.length_domain)
+    x_mid = min(xs, key=lambda x: abs(x - (xs[0] + 0.52 * (xs[-1] - xs[0]))))
+    assert list(m.fs.ed.scaling_node_set) == [xs[0], x_mid, xs[-1]]
+    assert x_mid == pytest.approx(0.5)
+    for bad in ([1.5], "middle"):
+        m = build_case_ed()
+        with pytest.raises(ConfigurationError):
+            m.fs.ed = MultiCompEDUnit(
+                default_property_package=m.fs.properties, scaling_nodes=bad
+            )
 
 
 @pytest.mark.core

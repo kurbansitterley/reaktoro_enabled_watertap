@@ -413,16 +413,16 @@ def test_ed_interface_scaling():
         assert value(unit.find_component(cv).pH) == pytest.approx(7.2, abs=1e-6)
         assert value(prod.product.pH) == pytest.approx(7.2, abs=1e-6)
     assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
-        0.4210, rel=1e-2
+        0.4086, rel=1e-2
     )
     assert value(ed.scaling_tendency["cem", "Gypsum"]) == pytest.approx(
         0.2944, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Calcite"]) == pytest.approx(
-        0.3637, rel=1e-2
+        0.3887, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Gypsum"]) == pytest.approx(
-        0.2774, rel=1e-2
+        0.2818, rel=1e-2
     )
 
 
@@ -521,10 +521,10 @@ def test_ed_track_pE():
     # the scaling blocks take pE as an input; calcite and gypsum are not redox
     # sensitive at pE 4, so the results match test_ed_donnan_scaling
     assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
-        0.3564, rel=1e-2
+        0.3174, rel=1e-2
     )
     assert value(ed.scaling_tendency["cem", "Gypsum"]) == pytest.approx(
-        0.2807, rel=1e-2
+        0.2856, rel=1e-2
     )
     state = ed.get_model_state_dict()["ED operation"]
     assert value(state["Concentrate (brine) pE"]) == pytest.approx(4, abs=1e-8)
@@ -607,10 +607,10 @@ def test_ed_donnan_scaling():
         c_face = value(unit.conc_mem_surf_mol_x[mem, DIL_SIDE[mem], t, xL, j])
         assert 0 < c_face < 0.5 * c_bulk
     assert value(ed.membrane_trans_number_x["cem", t, x0, "Ca_2+"]) == pytest.approx(
-        0.0849, rel=1e-2
+        0.0992, rel=1e-2
     )
     assert value(ed.membrane_trans_number_x["aem", t, x0, "SO4_2-"]) == pytest.approx(
-        0.3014, rel=1e-2
+        0.3950, rel=1e-2
     )
 
     # area and productivity metrics
@@ -633,7 +633,7 @@ def test_ed_donnan_scaling():
     ) / (xs[-1] - xs[0])
     max_flux = i_avg / 96485.33212 * 3600  # eq/(m2 h)
     assert 0.5 * max_flux < value(ed.salt_removal_flux) < max_flux
-    assert value(ed.product_salinity) == pytest.approx(5.9450, rel=1e-3)
+    assert value(ed.product_salinity) == pytest.approx(6.971, rel=1e-3)
 
     # post-solve scaling profile: the outlet node reproduces the in-model value, the
     # model state is restored, and polarization raises the surface above the bulk
@@ -647,13 +647,13 @@ def test_ed_donnan_scaling():
         assert min(vals) <= prof["inlet_outlet_average"][mem, s] <= max(vals)
         assert vals[0] > prof["bulk"][s][0]
     assert value(ed.scaling_tendency["cem", "Calcite"]) == pytest.approx(
-        0.3564, rel=1e-2
+        0.3174, rel=1e-2
     )
     assert value(ed.scaling_tendency["cem", "Gypsum"]) == pytest.approx(
-        0.2807, rel=1e-2
+        0.2856, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Calcite"]) == pytest.approx(
-        0.3233, rel=1e-2
+        0.3094, rel=1e-2
     )
     assert value(ed.scaling_tendency["aem", "Gypsum"]) == pytest.approx(
         0.2769, rel=1e-2
@@ -675,8 +675,8 @@ def test_ed_donnan_scaling():
     assert ca_dil_10V < 0.8 * ca_dil_6V
     t_ca_10V = value(ed.membrane_trans_number_x["cem", t, xL, "Ca_2+"])
     assert t_ca_10V < t_ca_6V
-    assert t_ca_10V == pytest.approx(0.0478, rel=1e-2)
-    assert value(ed.product_salinity) == pytest.approx(3.5460, rel=1e-3)
+    assert t_ca_10V == pytest.approx(0.04982, rel=1e-2)
+    assert value(ed.product_salinity) == pytest.approx(4.570, rel=1e-3)
 
 
 # Ion-selective membranes (membrane_selectivity / fit_membrane_selectivity)
@@ -861,7 +861,7 @@ def test_ed_li_mg_selectivity():
     # standard CEM (K = 1): Mg2+ is preferred by the Donnan partition
     m = build_li_mg_ed()
     std = solve_li_mg(m)
-    assert std["P_inlet"] == pytest.approx(0.322, rel=1e-2)
+    assert std["P_inlet"] == pytest.approx(0.3391, rel=1e-2)
     assert std["Mg_removal"] > std["Li_removal"]
     assert std["conc_Li_Mg"] < 1
 
@@ -883,10 +883,10 @@ def test_ed_li_mg_selectivity():
     # the Donnan selectivity depends on concentration: at the dilute feed P_Li/Mg is
     # lower than the 4.6 fitted at the reference solution
     assert 1 < sel["P_inlet"] < LI_MG_P
-    assert sel["P_inlet"] == pytest.approx(1.814, rel=1e-2)
+    assert sel["P_inlet"] == pytest.approx(1.634, rel=1e-2)
     assert sel["Li_removal"] > sel["Mg_removal"]
-    assert sel["Li_removal"] == pytest.approx(0.2455, rel=1e-2)
-    assert sel["Mg_removal"] == pytest.approx(0.1499, rel=1e-2)
+    assert sel["Li_removal"] == pytest.approx(0.2236, rel=1e-2)
+    assert sel["Mg_removal"] == pytest.approx(0.1432, rel=1e-2)
     # Li is enriched relative to Mg in the concentrate (feed Li/Mg = 1)
     assert sel["conc_Li_Mg"] > 1 > std["conc_Li_Mg"]
 

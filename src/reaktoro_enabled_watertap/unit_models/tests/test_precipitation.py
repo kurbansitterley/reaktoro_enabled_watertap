@@ -197,6 +197,7 @@ def test_precipitation_with_all_options():
         )
         == 4.293409784706255e-05
     )
+    # absent solids sit at the reaktoro-pse species_amount_zero_offset floor
     assert (
         pytest.approx(
             m.fs.precipitation.precipitation_reactor.flow_mass_precipitate[
@@ -204,7 +205,7 @@ def test_precipitation_with_all_options():
             ].value,
             1e-5,
         )
-        == 6.9149e-30
+        == 1.10833514520e-07
     )
     assert (
         pytest.approx(
@@ -213,7 +214,7 @@ def test_precipitation_with_all_options():
             ].value,
             1e-5,
         )
-        == 6.9149e-30
+        == 2.15954452107e-08
     )
 
 
@@ -301,6 +302,7 @@ def test_precipitation_with_custom_options():
         )
         == m.fs.precipitation.config.viable_reagents.solvents["NaOH"]["solvent_ratio"]
     )
+    # absent solids sit at the reaktoro-pse species_amount_zero_offset floor
     assert (
         pytest.approx(
             m.fs.precipitation.precipitation_reactor.flow_mass_precipitate[
@@ -308,7 +310,7 @@ def test_precipitation_with_custom_options():
             ].value,
             1e-5,
         )
-        == 3.6981e-26
+        == 1.10833521693e-07
     )
     assert (
         pytest.approx(

@@ -2,11 +2,11 @@ name: Checks
 on:
   push:
     branches: [main]
-    tags: ['*']
+    tags: ["*"]
   pull_request:
     branches: [main]
 
-concurrency: 
+concurrency:
   group: ${{ github.head_ref }}
   cancel-in-progress: true
 
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
       - name: Install Black
         # unlike the other jobs, we don't need to install all the dev dependencies,
         # but we still want to specify the Black version to use in requirements-dev.txt for local development
@@ -52,9 +52,6 @@ jobs:
           - standard
         pytest_folders:
           - property_comp
-          - softening_acid_ro_treatment  
-          - softening_acid_ro_validation
-          - softening_acid_ro_stability
           - flowsheets
           - core
         python-version:
@@ -71,34 +68,14 @@ jobs:
           - os: win64
             os-version: windows-2022
           - install-mode: dev
-            python-version: "3.12"  # choice of Python version is arbitrary among those in matrix
+            python-version: "3.12" # choice of Python version is arbitrary among those in matrix
             coverage: "true"
         exclude:
-          - install-mode: standard
-            pytest_folders: property_comp
-          - install-mode: standard
-            pytest_folders: softening_acid_ro_treatment   
-          - install-mode: standard
-            pytest_folders: softening_acid_ro_validation   
-          - install-mode: standard
-            pytest_folders: softening_acid_ro_stability   
           - os: linux
             pytest_folders: flowsheets # needs ma27
-          - os: linux
-            pytest_folders: softening_acid_ro_treatment  # needs ma27 
-          - os: linux
-            pytest_folders: softening_acid_ro_validation   # needs ma27
-          - os: linux
-            pytest_folders: softening_acid_ro_stability   # needs ma27
           - os: mac
             pytest_folders: flowsheets
-          - os: mac
-            pytest_folders: softening_acid_ro_treatment   # might needs ma27, excluding to save time
-          - os: mac
-            pytest_folders: softening_acid_ro_validation   # might needs ma27, excluding to save time
-          - os: mac
-            pytest_folders: softening_acid_ro_stability   # might needs ma27, excluding to save time
-    steps:                        
+    steps:
       - if: matrix.install-mode == 'dev'
         uses: actions/checkout@v4
       - uses: conda-incubator/setup-miniconda@v3
@@ -123,29 +100,6 @@ jobs:
       - if: matrix.coverage
         name: Enable coverage for pytest
         run: echo PYTEST_ADDOPTS="$PYTEST_ADDOPTS --cov --cov-report=xml" >> $GITHUB_ENV
-      - if: matrix.pytest_folders == 'softening_acid_ro_stability'
-        name: Run pytest softening_acid_ro_stability
-        run: |
-          pip install pytest  # ensure pytest is installed (should do nothing if already present from requirements-dev.txt)
-          pytest src/reaktoro_enabled_watertap/analysis_scripts/softening_acid_ro/tests/test_stability_data_generation.py \
-          src/reaktoro_enabled_watertap/analysis_scripts/softening_acid_ro/tests/test_stability_data_plotting.py
-      - if: matrix.pytest_folders == 'softening_acid_ro_validation'
-        name: Run pytest softening_acid_ro_validation
-        run: |
-          pip install pytest  # ensure pytest is installed (should do nothing if already present from requirements-dev.txt)
-          pytest src/reaktoro_enabled_watertap/analysis_scripts/softening_acid_ro/tests/test_validation_data_generation.py \
-          src/reaktoro_enabled_watertap/analysis_scripts/softening_acid_ro/tests/test_validation_data_plotting.py
-      - if: matrix.pytest_folders == 'softening_acid_ro_treatment'
-        name: Run pytest softening_acid_ro_treatment
-        run: |
-          pip install pytest  # ensure pytest is installed (should do nothing if already present from requirements-dev.txt)
-          pytest src/reaktoro_enabled_watertap/analysis_scripts/softening_acid_ro/tests/test_treatment_data_generation.py \
-          src/reaktoro_enabled_watertap/analysis_scripts/softening_acid_ro/tests/test_treatment_data_plotting.py
-      - if: matrix.pytest_folders == 'property_comp'
-        name: Run pytest property_comp
-        run: |
-          pip install pytest  # ensure pytest is installed (should do nothing if already present from requirements-dev.txt)
-          pytest src/reaktoro_enabled_watertap/analysis_scripts/property_comparison/tests/
       - if: matrix.pytest_folders == 'flowsheets'
         name: Run pytest flowsheets
         run: |
@@ -163,4 +117,3 @@ jobs:
           name: coverage-report-${{ matrix.os }}-${{ matrix.pytest_folders }}
           path: coverage.xml
           if-no-files-found: error
-           

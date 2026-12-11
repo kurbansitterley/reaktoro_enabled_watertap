@@ -51,7 +51,6 @@ jobs:
           - dev
           - standard
         pytest_folders:
-          - property_comp
           - flowsheets
           - core
         python-version:

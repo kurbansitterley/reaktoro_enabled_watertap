@@ -18,10 +18,11 @@ dependencies = [
     "parameter-sweep @ git+https://github.com/watertap-org/parameter-sweep.git", # grab latest version
 ]
 
-[pytest]
+[tool.pytest.ini_options]
 markers = [
     "analysis: marks tests as analysis (deselect with '-m \"not analysis\"')",
+    "component: marks tests as component (deselect with '-m \"not component\"')",
+    "core: marks tests as core (deselect with '-m \"not core\"')",
     "flowsheets: marks tests as flowsheets (deselect with '-m \"not flowsheets\"')",
-    "core: marks tests as core (deselect with '-m \"not core\"')",
-    "core: marks tests as core (deselect with '-m \"not core\"')",
+    "unit: marks tests as unit (deselect with '-m \"not unit\"')",
 ]

@@ -11,11 +11,10 @@ readme = "README.md"
 dynamic = ["version"]
 dependencies = [
     "pyomo",
+    "pyyaml",
     "idaes-pse>=2.5.0",
     "watertap>=1.0.0",
-    "psPlotKit @ git+https://github.com/avdudchenko/psPlotKit.git@v0.24",
     "reaktoro-pse @ git+https://github.com/watertap-org/reaktoro-pse.git",
-    "parameter-sweep @ git+https://github.com/watertap-org/parameter-sweep.git", # grab latest version
 ]
 
 [tool.pytest.ini_options]

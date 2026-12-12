@@ -202,18 +202,18 @@ def test_precipitation_with_all_options():
             m.fs.precipitation.precipitation_reactor.flow_mass_precipitate[
                 "Gypsum"
             ].value,
-            1e-5,
+            abs=1e-6,
         )
-        == 6.9149e-30
+        == 0  # absent, sits at reaktoro-pse species_amount_zero_offset floor
     )
     assert (
         pytest.approx(
             m.fs.precipitation.precipitation_reactor.flow_mass_precipitate[
                 "Brucite"
             ].value,
-            1e-5,
+            abs=1e-6,
         )
-        == 6.9149e-30
+        == 0  # absent, sits at reaktoro-pse species_amount_zero_offset floor
     )
 
 
@@ -306,9 +306,9 @@ def test_precipitation_with_custom_options():
             m.fs.precipitation.precipitation_reactor.flow_mass_precipitate[
                 "Anhydrite"
             ].value,
-            1e-5,
+            abs=1e-6,
         )
-        == 3.6981e-26
+        == 0  # absent, sits at reaktoro-pse species_amount_zero_offset floor
     )
     assert (
         pytest.approx(

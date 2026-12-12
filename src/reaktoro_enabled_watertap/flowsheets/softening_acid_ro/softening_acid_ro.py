@@ -113,7 +113,7 @@ def main(
             hpro=hpro,
             softening_reagents=["Na2CO3", "CaO"],
             acidification_reagents=["HCl", "H2SO4"],
-            rkt_hessian_type="LBFGS",
+            rkt_hessian_type="SR1",
             bfgs_initialization_type="GaussNewton",
             system_costing="Amusat_et_al_2024",
         )
@@ -128,7 +128,7 @@ def main(
 
 
 def enable_multi_process_reaktoro(
-    m, rkt_hessian_type="LBFGS", bfgs_initialization_type="GaussNewton"
+    m, rkt_hessian_type="SR1", bfgs_initialization_type="GaussNewton"
 ):
     """Enables use of parallel solves for reaktoro blocks,
     in RO mode there will be 3 reaktoro blocks
@@ -167,7 +167,7 @@ def build_model(
     water_case,
     multi_process_reaktoro=True,
     hpro=False,
-    rkt_hessian_type="LBFGS",
+    rkt_hessian_type="SR1",
     bfgs_initialization_type="GaussNewton",
     softening_reagents=["Na2CO3", "CaO"],
     acidification_reagents=["HCl", "H2SO4"],
@@ -190,6 +190,7 @@ def build_model(
                 - BFGS_mod - modified BFGS
                 - BFGS_damp - damped BFGS
                 - BFGS_ipopt - BFGS with ipopt update step
+                - SR1 - symmetric rank one update (default)
         softening_reagents (list): List of reagents to use in the softening unit.
         acidification_reagents (list): List of reagents to use in the acidification unit.
         feed_flow_rate: volumetric flow rate of the feed water to the system.

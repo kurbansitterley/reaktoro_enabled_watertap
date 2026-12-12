@@ -7,6 +7,11 @@ For reaktoro-pse usage refer to [reaktoro-pse github](https://github.com/waterta
 
 For reaktoro usage refer to [reaktoro](https://reaktoro.org/index.html)
 
+### For code base used in Reaktoro paper please refer to [reaktoro_paper_codebase branch](https://github.com/watertap-org/reaktoro_enabled_watertap/tree/reaktoro_paper_codebase). 
+    The current codebase is transiting to more detailed model formulations and use of Trust Region Method which is more stable then original GrayBox method. 
+        1. The Trust region method still relies on original Jacobian and Hessian methods to build linear/qudratic surrogates and should produce same results. 
+        2. The original formulation used single component transport models for RO, with new models being added using multi-component RO model which changes transport estimates and costs as a result of how RO is configured and how Reaktoro is coupled making original analysis results different. 
+
 ## 2 Example flowsheets
 ### a. Reverse osmosis with acid addition and softening as pre-treatment 
 
@@ -16,23 +21,12 @@ This is a standard flowsheet used for demonstrating advanced water chemistry mod
     b. pH change via addition of acid
     c. Scaling potential in the Reverse Osmosis process.
 
-
-## 3 Example analysis
-The repository includes example analysis that are featured in publications that are either published, under review, or might be in preparation. 
-To reproduce results please review the analysis_scripts folder. 
-
-### 3.1 Generating analysis data
-Please review files in data_generation folder and run all the analysis script python files. Generally, these will use the [loop_tool](https://watertap.readthedocs.io/en/latest/how_to_guides/how_to_use_loopTool_to_explore_flowsheets.html). Review accompanying .yaml files to understand the sweeps being performed, and likely accompanying readme file. 
-
-### 3.2 Figure generation and data processing. 
-Please review the executable python files in the figure_generation folder, and run them to generate figures. The repo does not include any of the necessary data, so please refer to the readme file in the folder or generate data using the files in the data_generation folder. 
-
-## 4 Reaktoro enabled unit models with simplified functionality. 
+## 3 Reaktoro enabled unit models with simplified functionality. 
 All unit models are designed to work with MCAS property package, and are available in unit_models folder. 
 
 These units use the "WaterTAPFlowsheetBlock" for simple connection and management, they use standard configuration options as most IDAES and WaterTAP models, but include additional standard functions and routines. 
 
-### 4.1 Connecting two unit models together. 
+### 3.1 Connecting two unit models together. 
 The unit models have standard ports that now feature a connect_to functionality. This will create an arc to another unit for you. 
 To connect two units simply do as follows:
 

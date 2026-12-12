@@ -1143,6 +1143,30 @@ class MultiCompMVCData(WaterTapFlowsheetBlockData):
         )
         iscale.set_scaling_factor(self.Q_ext, 1e-6)
 
+    def _deactivate_outlet_connections(self):
+        """Deactivates this unit's outlet connections and returns what was deactivated.
+
+        connect_to places the connection to a downstream unit (expanded arc and
+        pH/pE equality constraints) on this block, so solving this block during
+        initialization would also include the downstream unit's inlet variables.
+        The cyipopt grey box solver fails on variables outside the solved block
+        (KeyError), e.g. when the brine is connected to a product unit.
+        """
+        deactivated = []
+        for connection in self.outlet_connections:
+            components = [
+                constraint
+                for constraint, _, _ in connection.registered_equality_constraints
+            ]
+            # expanded_block exists once network.expand_arcs has been applied
+            if connection.registered_arc.expanded_block is not None:
+                components.append(connection.registered_arc.expanded_block)
+            for component in components:
+                if component.active:
+                    component.deactivate()
+                    deactivated.append(component)
+        return deactivated
+
     def initialize_unit(self):
         if self.config.mvc_property_package is not None:
             init_translator_block(self.feed_translator)
@@ -1201,67 +1225,73 @@ class MultiCompMVCData(WaterTapFlowsheetBlockData):
         if self.find_component("scaling_block") is not None:
             self.scaling_block.initialize()
             self.deactivate_scaling_constraints()
-        self.inlet.fix()
-        solver = get_solver()
-        # prepare for initial optimal design
-        self.set_brine_distillate_outlet_pressure()
-        self.hx_distillate.delta_temperature_in.setlb(1)
-        self.hx_distillate.delta_temperature_out.setlb(1)
+        # solve only this unit: its outlet connections reference downstream units
+        deactivated = self._deactivate_outlet_connections()
+        try:
+            self.inlet.fix()
+            solver = get_solver()
+            # prepare for initial optimal design
+            self.set_brine_distillate_outlet_pressure()
+            self.hx_distillate.delta_temperature_in.setlb(1)
+            self.hx_distillate.delta_temperature_out.setlb(1)
 
-        self.hx_brine.delta_temperature_in.setlb(1)
-        self.hx_brine.delta_temperature_out.setlb(1)
+            self.hx_brine.delta_temperature_in.setlb(1)
+            self.hx_brine.delta_temperature_out.setlb(1)
 
-        self.evaporator.delta_temperature_in.setlb(None)
-        self.evaporator.delta_temperature_out.setlb(None)
-        self.recovery.fix()
-        assert degrees_of_freedom(self) == 0
-        self.evaporator.area.unfix()
-        self.evaporator.outlet_brine.temperature[0].unfix()
-        self.compressor.pressure_ratio.unfix()
-        self.hx_distillate.area.unfix()
-        self.hx_brine.area.unfix()
-        self.recovery.unfix()
+            self.evaporator.delta_temperature_in.setlb(None)
+            self.evaporator.delta_temperature_out.setlb(None)
+            self.recovery.fix()
+            assert degrees_of_freedom(self) == 0
+            self.evaporator.area.unfix()
+            self.evaporator.outlet_brine.temperature[0].unfix()
+            self.compressor.pressure_ratio.unfix()
+            self.hx_distillate.area.unfix()
+            self.hx_brine.area.unfix()
+            self.recovery.unfix()
 
-        self._objective = Objective(
-            expr=(
-                (self.config.target_temperature + 273.15)
-                - self.evaporator.outlet_brine.temperature[0]
+            self._objective = Objective(
+                expr=(
+                    (self.config.target_temperature + 273.15)
+                    - self.evaporator.outlet_brine.temperature[0]
+                )
+                ** 2
+                + (self.config.target_recovery - self.recovery) ** 2
+                + (self.evaporator.area) ** 2
+                + (self.hx_distillate.area) ** 2
+                + (self.hx_brine.area) ** 2
+                + (self.compressor.pressure_ratio) ** 2
             )
-            ** 2
-            + (self.config.target_recovery - self.recovery) ** 2
-            + (self.evaporator.area) ** 2
-            + (self.hx_distillate.area) ** 2
-            + (self.hx_brine.area) ** 2
-            + (self.compressor.pressure_ratio) ** 2
-        )
 
-        if self.find_component("scaling_block") is not None:
-            self.scaling_block.deactivate()
-        result = solver.solve(self, tee=True)
-        if self.find_component("scaling_block") is not None:
-            self.scaling_block.activate()
-            self.scaling_block.initialize()
-            solver = get_cyipopt_watertap_solver()
+            if self.find_component("scaling_block") is not None:
+                self.scaling_block.deactivate()
             result = solver.solve(self, tee=True)
-        self.del_component("_objective")
-        self.report()
+            if self.find_component("scaling_block") is not None:
+                self.scaling_block.activate()
+                self.scaling_block.initialize()
+                solver = get_cyipopt_watertap_solver()
+                result = solver.solve(self, tee=True)
+            self.del_component("_objective")
+            self.report()
 
-        # from idaes.core.util.model_diagnostics import DiagnosticsToolbox
+            # from idaes.core.util.model_diagnostics import DiagnosticsToolbox
 
-        # dg = DiagnosticsToolbox(self)
-        # dg.display_constraints_with_large_residuals()
-        # dg.display_variables_at_or_outside_bounds()
-        # dg.compute_infeasibility_explanation()
-        assert_optimal_termination(result)
-        self.evaporator.area.unfix()
-        self.evaporator.outlet_brine.temperature[0].fix()
-        self.compressor.pressure_ratio.fix()
-        self.hx_distillate.area.fix()
-        self.hx_brine.area.fix()
-        self.recovery.fix()
-        assert degrees_of_freedom(self) == 0
-        self.inlet.unfix()
-        self.initialized = True
+            # dg = DiagnosticsToolbox(self)
+            # dg.display_constraints_with_large_residuals()
+            # dg.display_variables_at_or_outside_bounds()
+            # dg.compute_infeasibility_explanation()
+            assert_optimal_termination(result)
+            self.evaporator.area.unfix()
+            self.evaporator.outlet_brine.temperature[0].fix()
+            self.compressor.pressure_ratio.fix()
+            self.hx_distillate.area.fix()
+            self.hx_brine.area.fix()
+            self.recovery.fix()
+            assert degrees_of_freedom(self) == 0
+            self.inlet.unfix()
+            self.initialized = True
+        finally:
+            for component in deactivated:
+                component.activate()
         # assert False
 
     def get_model_state_dict(self):

@@ -875,6 +875,10 @@ class MultiCompEDUnitData(WaterTapFlowsheetBlockData):
                 )
 
         self.unit = Electrodialysis1D(**self.get_ed_config())
+        # WaterTAP bounds the cumulative stack power at 12.1 kW, a lab-scale value: a
+        # full-size stack at high salinity passes it, which makes the model infeasible
+        for var in self.unit.diluate.power_electrical_x.values():
+            var.setub(None)
         # with the Sherwood film thickness i_lim follows from the film (build_dl_thickness)
         if (
             self.config.dl_thickness_method == DLThicknessMethod.watertap
